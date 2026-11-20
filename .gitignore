@@ -4,6 +4,7 @@ config.json
 *.db-shm
 *.db-wal
 cookies.txt
+cookies.txt.lock
 .env
 
 # 微信登录态
