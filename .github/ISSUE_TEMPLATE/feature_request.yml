@@ -1,0 +1,23 @@
+name: 功能或文档建议（Feature / Docs）
+description: 提出与本项目定位一致的改进建议、运维补强或文档优化
+title: "[Suggestion]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提出前请先浏览 [版本规划](https://github.com/HeisenbugChan/wechat-muse-bridge-public/blob/main/docs/ROADMAP.md) 中的“明确不做”清单（不做多模型抽象、不做自动更新、不接非官方注入协议）。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的实际问题
+      placeholder: 描述你在使用或部署过程中遇到的真实痛点
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案与影响范围
+      placeholder: 说明期望的改动，以及是否同时影响自有机器版与 Muse 自带机器版
+    validations:
+      required: true

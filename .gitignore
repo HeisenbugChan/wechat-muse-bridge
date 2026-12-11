@@ -31,6 +31,10 @@ profiles/
 node_modules/
 dist/
 
+# Python
+__pycache__/
+*.py[cod]
+
 # 备份
 *.bak
 *.backup

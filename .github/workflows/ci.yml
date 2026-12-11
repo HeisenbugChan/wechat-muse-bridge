@@ -31,3 +31,6 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Check Python gateway syntax
+        working-directory: .
+        run: python3 -m py_compile muse-cli/gateway.py

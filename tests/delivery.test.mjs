@@ -22,6 +22,7 @@ function harness(reply,files,onFile = async () => {},onText = async () => 'sent'
     sendMediaReply:onFile, sendOnce:onText, sleep:async () => {}, splitText,
     sendNotice:async (_account,_row,text) => {notices.push(text); return 'sent';},
   });
+  scope.runMuseCli = (args, opts) => scope.execFileAsync(scope.config.muse_cli_path, args, opts);
   vm.runInContext(dbCode + '\n' + replyCode + '\n' + taskCode,scope);
   scope.openDb();
   scope.db.prepare('INSERT INTO tasks(message_id,status,text,from_user_id,context_token,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')

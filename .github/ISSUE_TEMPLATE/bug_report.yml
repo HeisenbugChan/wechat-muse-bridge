@@ -1,0 +1,50 @@
+name: 问题反馈（Bug Report）
+description: 报告桥接运行异常、部署脚本报错或文档不一致问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先查阅 [常见问题](https://github.com/HeisenbugChan/wechat-muse-bridge-public/blob/main/docs/FAQ.md) 与 [安全与隐私](https://github.com/HeisenbugChan/wechat-muse-bridge-public/blob/main/SECURITY.md)。
+        **严禁粘贴真实 Cookie、微信登录态、私钥、个人聊天记录或未脱敏的服务器 IP/路径。**
+  - type: dropdown
+    id: route
+    attributes:
+      label: 部署路线
+      options:
+        - 方案 A：使用自己的机器（deployments/direct）
+        - 方案 B：使用 Muse 自带机器（deployments/vm-tunnel）
+        - 本地开发 / 测试环境
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境版本
+      placeholder: "例如：v1.1.0 / Node 22.x / Python 3.11 / Linux"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 现象描述与复现步骤
+      placeholder: |
+        1. 执行了什么操作或发送了什么类型消息
+        2. 预期结果是什么
+        3. 实际出现了什么现象
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的关键日志（可选）
+      description: 请确认已移除所有凭据、账号 ID、私人消息内容和主机标识
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私与脱敏确认
+      options:
+        - label: 我已确认以上内容不包含任何 Cookie、微信登录态、配置文件原件、真实 IP、个人姓名或私人聊天记录
+          required: true

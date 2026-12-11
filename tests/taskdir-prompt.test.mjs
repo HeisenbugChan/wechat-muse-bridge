@@ -81,6 +81,7 @@ test('纯文本任务：getMaxSeq/execFileAsync 调用前 task 目录已存在�
     splitText: text => [text],
     sendNotice: async () => 'sent',
   });
+  scope.runMuseCli = (args, opts) => scope.execFileAsync(scope.config.muse_cli_path, args, opts);
   // 注入源码真实的 buildMuseText（markerFor 用等价 mock，避免引入 BRIDGE_DIR 等无关依赖）
   const promptFns = source.slice(source.indexOf('function buildMuseText'), source.indexOf('function stripMarker'));
   const sendFn = source.slice(source.indexOf('async function sendReply'), source.indexOf('/** 通知类短消息'));

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 const root = fileURLToPath(new URL('../',import.meta.url));
 const script = fileURLToPath(new URL('../scripts/qr-login.mjs',import.meta.url));
-const loader = new URL('./qr-loader.mjs',import.meta.url).href;
+const loader = new URL('./helpers/qr-loader.mjs',import.meta.url).href;
 const register = 'data:text/javascript,' + encodeURIComponent(`import {register} from 'node:module'; register(${JSON.stringify(loader)});`);
 function fixture(profile,expected='YOUR_WECHAT_USER_ID') {
   const home = fs.mkdtempSync(path.join(root,'.test-tmp-qr-'));

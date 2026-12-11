@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="490" viewBox="0 0 1200 490" fill="none">
+  <defs>
+    <marker id="arrowG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9 z" fill="#34D399"/></marker>
+    <marker id="arrowI" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9 z" fill="#818CF8"/></marker>
+  </defs>
+  <rect width="1200" height="490" rx="20" fill="#11161F"/>
+  <rect x="0.5" y="0.5" width="1199" height="489" rx="20" stroke="#2A313C" stroke-width="1"/>
+  <text x="40" y="48" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="20" font-weight="700" fill="#F3F4F6">系统全景架构</text>
+  <text x="176" y="47" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12.5" fill="#8B949E">MULTI-PROFILE · LOCAL STATE MACHINE · FULL MUSE BACKEND</text>
+  <g transform="translate(40, 80)">
+    <rect width="268" height="370" rx="16" fill="#161B22" stroke="#1D5A47" stroke-width="1.2"/>
+    <rect x="18" y="18" width="102" height="24" rx="12" fill="#0E2922" stroke="#1D5A47"/>
+    <text x="69" y="34" text-anchor="middle" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#6EE7B7">WECHAT LAYER</text>
+    <text x="18" y="72" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="18" font-weight="700" fill="#F3F4F6">微信官方通道</text>
+    <text x="18" y="95" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13" fill="#9CA3AF">ClawBot 扫码接入 · 零注入</text>
+    <rect x="18" y="118" width="232" height="62" rx="12" fill="#1C2128" stroke="#2A313C"/>
+    <circle cx="36" cy="142" r="4.5" fill="#34D399"/>
+    <text x="49" y="146" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" font-weight="600" fill="#F3F4F6">主号 Profile (default)</text>
+    <text x="32" y="167" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">独立扫码登录态 · 专属会话</text>
+    <rect x="18" y="192" width="232" height="62" rx="12" fill="#1C2128" stroke="#2A313C"/>
+    <circle cx="36" cy="216" r="4.5" fill="#34D399"/>
+    <text x="49" y="220" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" font-weight="600" fill="#F3F4F6">家人 Profile (family / N)</text>
+    <text x="32" y="241" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">目录与数据库隔离 · 默认归档隐藏</text>
+    <text x="18" y="286" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12.5" font-weight="600" fill="#9CA3AF">支持收发类型</text>
+    <g transform="translate(18, 298)">
+      <rect x="0" y="0" width="52" height="26" rx="8" fill="#1C2128" stroke="#2A313C"/><text x="26" y="17" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">文字</text>
+      <rect x="59" y="0" width="52" height="26" rx="8" fill="#1C2128" stroke="#2A313C"/><text x="85" y="17" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">图片</text>
+      <rect x="118" y="0" width="52" height="26" rx="8" fill="#1C2128" stroke="#2A313C"/><text x="144" y="17" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">语音</text>
+      <rect x="177" y="0" width="55" height="26" rx="8" fill="#1C2128" stroke="#2A313C"/><text x="204.5" y="17" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">视频</text>
+      <rect x="0" y="34" width="232" height="26" rx="8" fill="#1C2128" stroke="#2A313C"/><text x="116" y="51" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="11.5" fill="#9CA3AF">Excel · Word · PPTX · 文本/扫描 PDF</text>
+    </g>
+  </g>
+  <path d="M 310 232 L 368 232" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrowG)"/>
+  <text x="339" y="220" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="11" fill="#8B949E">长轮询</text>
+  <path d="M 368 292 L 310 292" stroke="#34D399" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrowG)"/>
+  <text x="339" y="312" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="11" fill="#8B949E">文字/附件</text>
+  <g transform="translate(376, 80)">
+    <rect width="424" height="370" rx="16" fill="#161B22" stroke="#3B4351" stroke-width="1.2"/>
+    <rect x="20" y="18" width="126" height="24" rx="12" fill="#1C2128" stroke="#2A313C"/>
+    <text x="83" y="34" text-anchor="middle" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#9CA3AF">BRIDGE DAEMON</text>
+    <text x="20" y="72" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="18" font-weight="700" fill="#F3F4F6">bridge.js · 每 Profile 单一常驻进程</text>
+    <text x="20" y="95" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13" fill="#9CA3AF">systemd 托管 · Tgid 三道关单实例防重 · 内存上限 250M</text>
+    <rect x="20" y="118" width="186" height="108" rx="12" fill="#1C2128" stroke="#2A313C"/>
+    <text x="34" y="143" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="14" font-weight="600" fill="#F3F4F6">任务状态机 (tasks.db)</text>
+    <text x="34" y="166" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" fill="#9CA3AF">received → running → sent</text>
+    <text x="34" y="187" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">逐段、逐附件记录真实回执</text>
+    <text x="34" y="207" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">未知发送结果绝不盲目重发</text>
+    <rect x="218" y="118" width="186" height="108" rx="12" fill="#1C2128" stroke="#2A313C"/>
+    <text x="232" y="143" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="14" font-weight="600" fill="#F3F4F6">本地日常工具引擎</text>
+    <text x="232" y="166" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">30s 后台定时提醒调度器</text>
+    <text x="232" y="187" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">待办管理 · 资料索引找回</text>
+    <text x="232" y="207" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">回复偏好 · 长任务进度提示</text>
+    <rect x="20" y="240" width="186" height="108" rx="12" fill="#1C2128" stroke="#2A313C"/>
+    <text x="34" y="265" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="14" font-weight="600" fill="#F3F4F6">自动归档与隐藏</text>
+    <text x="34" y="288" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">常态归档不打扰主会话列表</text>
+    <text x="34" y="309" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">来消息自动解归档收发</text>
+    <text x="34" y="329" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">空闲 60s 归档 + 10m 兜底</text>
+    <rect x="218" y="240" width="186" height="108" rx="12" fill="#1C2128" stroke="#2A313C"/>
+    <text x="232" y="265" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="14" font-weight="600" fill="#F3F4F6">媒体与附件安全层</text>
+    <text x="232" y="288" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">任务目录绝对路径严格校验</text>
+    <text x="232" y="309" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">视频 3 帧抽样 · 微信转写</text>
+    <text x="232" y="329" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#8B949E">CDN 上传 5 次指数退避</text>
+  </g>
+  <path d="M 802 232 L 864 232" stroke="#818CF8" stroke-width="1.8" marker-end="url(#arrowI)"/>
+  <text x="833" y="220" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="11" fill="#8B949E">子进程</text>
+  <path d="M 864 292 L 802 292" stroke="#818CF8" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrowI)"/>
+  <text x="833" y="312" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="11" fill="#8B949E">结果/产物</text>
+  <g transform="translate(872, 80)">
+    <rect width="288" height="370" rx="16" fill="#161B22" stroke="#383F7A" stroke-width="1.2"/>
+    <rect x="18" y="18" width="114" height="24" rx="12" fill="#1B1E3B" stroke="#383F7A"/>
+    <text x="75" y="34" text-anchor="middle" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#A5B4FC">MUSE BACKEND</text>
+    <text x="18" y="72" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="18" font-weight="700" fill="#F3F4F6">muse-cli v2.3 → Muse</text>
+    <text x="18" y="95" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13" fill="#9CA3AF">完整助手后端 · 非裸模型调用</text>
+    <rect x="18" y="118" width="252" height="108" rx="12" fill="#1B1E3B" stroke="#383F7A"/>
+    <text x="34" y="143" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="14" font-weight="600" fill="#F3F4F6">gateway.py v2.3 网关补丁</text>
+    <text x="34" y="166" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">• 文件锁 + 原子替换回写轮换字段</text>
+    <text x="34" y="187" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">• 权限 600，只记 12 位指纹不落明文</text>
+    <text x="34" y="207" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">• 串行调用队列，防并发写入冲突</text>
+    <rect x="18" y="240" width="252" height="108" rx="12" fill="#1C2128" stroke="#2A313C"/>
+    <text x="34" y="265" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="14" font-weight="600" fill="#F3F4F6">完整 Muse 工作区能力</text>
+    <text x="34" y="288" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">• 与主窗口共享长期记忆与文件</text>
+    <text x="34" y="309" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">• 读写 Office / PDF / 生成新文档</text>
+    <text x="34" y="329" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12" fill="#9CA3AF">• 每 Profile 独占独立对话编号</text>
+  </g>
+</svg>

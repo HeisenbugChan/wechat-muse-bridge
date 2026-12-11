@@ -8,8 +8,8 @@
 
 共享代码相同，部署方式按机器分两个目录，详见 [deployments/README.md](../deployments/README.md)：
 
-- 自有 VPS 直连：`deployments/direct/`，桥放稳定 VPS 上直连 muse.ai，不要隧道、不要看门狗。
-- 临时 VM + 隧道 + 看门狗：`deployments/vm-tunnel/`，桥只能跑在会被替换的临时 VM 上，看门狗必装。
+- 方案 A · 自有机器直连版：`deployments/direct/`，桥放稳定 Linux / VPS 上直连 muse.ai，不要隧道、不要看门狗。
+- 方案 B · Muse 自带机器版：`deployments/vm-tunnel/`，桥跑在可能换机的临时 VM 上，看门狗必装，隧道与本地语音转写按需选装。
 
 下面是通用安装步骤；取 unit 文件时按选定的目录取，不要用仓库根目录的旧文件。AI 部署直接用 [AI 部署提示词](AI_DEPLOY_PROMPT.md)，它会先问清楚再选路线。
 
@@ -87,7 +87,7 @@ python3 -m venv "$WHISPER_VENV"
 HF_HUB_OFFLINE=0 "$WHISPER_VENV/bin/python" -c \
   "from faster_whisper import WhisperModel; WhisperModel('tiny', device='cpu', compute_type='int8')"
 
-sudo cp "$REPO/scripts/faster-whisper-wrapper.py" /usr/local/bin/faster-whisper
+sudo cp "$REPO/deployments/vm-tunnel/faster-whisper-wrapper.py" /usr/local/bin/faster-whisper
 sudo chmod +x /usr/local/bin/faster-whisper
 export WHISPER_VENV_PYTHON="$WHISPER_VENV/bin/python"
 ```

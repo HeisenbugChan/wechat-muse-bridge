@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" fill="none">
+  <rect width="1200" height="420" rx="20" fill="#FAFAFB"/>
+  <rect x="0.5" y="0.5" width="1199" height="419" rx="20" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="40" y="48" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="20" font-weight="700" fill="#111827">两条官方并行部署路线</text>
+  <text x="272" y="47" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12.5" fill="#6B7280">SAME CORE CODE · CHOOSE BY YOUR INFRASTRUCTURE</text>
+  <g transform="translate(40, 76)">
+    <rect width="544" height="308" rx="16" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.3"/>
+    <rect x="24" y="22" width="122" height="24" rx="12" fill="#ECFDF5" stroke="#A7F3D0"/>
+    <text x="85" y="38" text-anchor="middle" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#047857">ROUTE A · DIRECT</text>
+    <rect x="156" y="22" width="150" height="24" rx="12" fill="#F4F5F7" stroke="#E5E7EB"/>
+    <text x="231" y="38" text-anchor="middle" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" fill="#6B7280">deployments/direct/</text>
+    <text x="24" y="80" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="19.5" font-weight="700" fill="#111827">使用自己的机器（自有 Linux / VPS 直连）</text>
+    <text x="24" y="104" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" fill="#4B5563">适合有稳定常驻 Linux 主机的用户 · 架构极简低开销</text>
+    <g transform="translate(24, 126)">
+      <rect x="0" y="0" width="136" height="44" rx="10" fill="#F4F5F7" stroke="#E5E7EB"/><text x="68" y="26.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13" font-weight="600" fill="#111827">自有 Linux 主机</text>
+      <line x1="138" y1="22" x2="174" y2="22" stroke="#07C160" stroke-width="1.8"/><polygon points="173,18 180,22 173,26" fill="#07C160"/>
+      <rect x="182" y="0" width="144" height="44" rx="10" fill="#ECFDF5" stroke="#A7F3D0"/><text x="254" y="26.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13" font-weight="600" fill="#047857">普通用户 systemd</text>
+      <line x1="328" y1="22" x2="364" y2="22" stroke="#07C160" stroke-width="1.8"/><polygon points="363,18 370,22 363,26" fill="#07C160"/>
+      <rect x="372" y="0" width="124" height="44" rx="10" fill="#F4F5F7" stroke="#E5E7EB"/><text x="434" y="26.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13" font-weight="600" fill="#111827">直连 Muse / 微信</text>
+    </g>
+    <text x="24" y="206" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" fill="#4B5563">•  无隧道、无代理包装脚本，预热快（实测 ~4 秒）</text>
+    <text x="24" y="232" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" fill="#4B5563">•  systemd 内置失败重启 + 10 分钟 3 次熔断保护</text>
+    <text x="24" y="258" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" fill="#4B5563">•  默认使用微信自带语音转写，零额外模型内存占用</text>
+    <text x="24" y="284" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12.5" fill="#B45309">ⓘ  v1.2 计划补齐只读熔断告警脚本（当前需按日志核查）</text>
+  </g>
+  <g transform="translate(616, 76)">
+    <rect width="544" height="308" rx="16" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.3"/>
+    <rect x="24" y="22" width="130" height="24" rx="12" fill="#EEF2FF" stroke="#C7D2FE"/>
+    <text x="89" y="38" text-anchor="middle" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#4338CA">ROUTE B · MUSE VM</text>
+    <rect x="164" y="22" width="172" height="24" rx="12" fill="#F4F5F7" stroke="#E5E7EB"/>
+    <text x="250" y="38" text-anchor="middle" font-family='"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" fill="#6B7280">deployments/vm-tunnel/</text>
+    <text x="24" y="80" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="19.5" font-weight="700" fill="#111827">使用 Muse 自带机器（临时 VM + 看门狗）</text>
+    <text x="24" y="104" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" fill="#4B5563">适合无独立服务器的用户 · 自动对抗换机丢系统配置</text>
+    <g transform="translate(24, 126)">
+      <rect x="0" y="0" width="136" height="44" rx="10" fill="#F4F5F7" stroke="#E5E7EB"/><text x="68" y="26.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13" font-weight="600" fill="#111827">Muse 自带 VM</text>
+      <line x1="138" y1="22" x2="174" y2="22" stroke="#5E6AD2" stroke-width="1.8"/><polygon points="173,18 180,22 173,26" fill="#5E6AD2"/>
+      <rect x="182" y="0" width="144" height="44" rx="10" fill="#EEF2FF" stroke="#C7D2FE"/><text x="254" y="26.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13" font-weight="600" fill="#4338CA">看门狗 (必装)</text>
+      <line x1="328" y1="22" x2="364" y2="22" stroke="#5E6AD2" stroke-width="1.8" stroke-dasharray="4 3"/><polygon points="363,18 370,22 363,26" fill="#5E6AD2"/>
+      <rect x="372" y="0" width="124" height="44" rx="10" fill="#F4F5F7" stroke="#E5E7EB"/><text x="434" y="26.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12.5" font-weight="600" fill="#111827">隧道 / 转写(选装)</text>
+    </g>
+    <text x="24" y="206" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" fill="#4B5563">•  看门狗定时巡检，VM 重建丢 /etc 时自动补回 Unit 并拉起</text>
+    <text x="24" y="232" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" fill="#4B5563">•  内置 10 分钟 401 ≥3 次自动熔断停手，防死循环</text>
+    <text x="24" y="258" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="13.5" fill="#4B5563">•  出口被 403 拦截时，可按需启用 SSH SOCKS5H 隧道分流</text>
+    <text x="24" y="284" font-family='-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' font-size="12.5" fill="#4338CA">ⓘ  默认走微信语音转写；需要视频音轨转写时可选装 faster-whisper</text>
+  </g>
+</svg>

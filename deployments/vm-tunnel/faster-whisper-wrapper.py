@@ -22,7 +22,7 @@ Setup:
   # Then offline use works.
 
 Install:
-  sudo cp faster-whisper-wrapper.py /usr/local/bin/faster-whisper
+  sudo cp deployments/vm-tunnel/faster-whisper-wrapper.py /usr/local/bin/faster-whisper
   sudo chmod +x /usr/local/bin/faster-whisper
   # Edit shebang to point to your venv python, or set:
   # export WHISPER_VENV_PYTHON=/opt/whisper-venv/bin/python

@@ -4,9 +4,9 @@
 # 覆盖主桥 wechat-muse-bridge 与家人 profile wechat-muse-bridge-family。
 # 由看门狗 cron worker 每 30 分钟执行一次（2026-10-30 起为省额度由 15 分钟改为 30 分钟）。
 set -u
-UNIT_SRC="$HOME/wechat-muse-bridge/wechat-muse-bridge.service"
+UNIT_SRC="$HOME/wechat-muse-bridge/deployments/vm-tunnel/wechat-muse-bridge.service"
 UNIT_DST="/etc/systemd/system/wechat-muse-bridge.service"
-FAMILY_UNIT_SRC="$HOME/wechat-muse-bridge/wechat-muse-bridge-family.service"
+FAMILY_UNIT_SRC="$HOME/wechat-muse-bridge/deployments/vm-tunnel/wechat-muse-bridge-family.service"
 FAMILY_UNIT_DST="/etc/systemd/system/wechat-muse-bridge-family.service"
 LOG="$HOME/wechat-muse-bridge/bridge/logs/watchdog.log"
 # 人工停机标记：服务在 10 分钟内拉起失败 ≥3 次时（如 Muse cookie 401 反复失败），
@@ -101,9 +101,9 @@ fi
 # VPS 隧道：muse-cli 经 127.0.0.1:11080 走 VPS 出口，两桥预热都依赖它。
 # VM 替换会清空 /etc/systemd/system 下的 tunnel unit 与两桥的 tunnel drop-in，
 # 不补回会导致预热连不上 muse.ai、两桥反复拉起失败。必须先于两桥恢复。
-TUNNEL_UNIT_SRC="$HOME/wechat-muse-bridge/muse-vps-tunnel.service"
+TUNNEL_UNIT_SRC="$HOME/wechat-muse-bridge/deployments/vm-tunnel/muse-vps-tunnel.service"
 TUNNEL_UNIT_DST="/etc/systemd/system/muse-vps-tunnel.service"
-DROPIN_SRC="$HOME/wechat-muse-bridge/bridge-tunnel-dropin-10-tunnel.conf"
+DROPIN_SRC="$HOME/wechat-muse-bridge/deployments/vm-tunnel/bridge-tunnel-dropin-10-tunnel.conf"
 if [[ ! -f "$TUNNEL_UNIT_DST" ]]; then
   if cp "$TUNNEL_UNIT_SRC" "$TUNNEL_UNIT_DST" 2>/dev/null; then
     systemctl daemon-reload 2>/dev/null
@@ -160,17 +160,19 @@ if [[ "$HALTED" == 0 ]] && ! systemctl is-active --quiet wechat-muse-bridge-fami
 fi
 
 # faster-whisper CLI 入口：VM 替换会清空 /usr/local/bin（非持久目录），
-# 而实现脚本与模型都在 home 目录下持久保存，这里只补回入口 shim。
+# 而实现脚本与模型都在 home 目录下持久保存，这里仅在对应 venv python 存在时补回入口 shim。
 # bridge.js 用 bare-name "faster-whisper" 调用，依赖 PATH 解析。
 FW_BIN="/usr/local/bin/faster-whisper"
-if [[ ! -x "$FW_BIN" ]]; then
-  cat > "$FW_BIN" 2>/dev/null << 'SHIM'
+FW_PY="$HOME/faster-whisper-venv/bin/python"
+FW_WRAPPER="$HOME/wechat-muse-bridge/deployments/vm-tunnel/faster-whisper-wrapper.py"
+if [[ ! -x "$FW_BIN" && -x "$FW_PY" && -f "$FW_WRAPPER" ]]; then
+  cat > "$FW_BIN" 2>/dev/null << SHIM
 #!/bin/sh
 # Shim: faster-whisper CLI for WeChat bridge (entry point).
 # Real implementation lives in the repo (persistent across VM replacements):
-#   /home/YOUR_SERVICE_USER/wechat-muse-bridge/scripts/faster-whisper-wrapper.py
+#   $FW_WRAPPER
 # Runs under the dedicated venv python which has faster_whisper installed.
-exec /home/YOUR_SERVICE_USER/faster-whisper-venv/bin/python /home/YOUR_SERVICE_USER/wechat-muse-bridge/scripts/faster-whisper-wrapper.py "$@"
+exec "$FW_PY" "$FW_WRAPPER" "\$@"
 SHIM
   chmod 755 "$FW_BIN" 2>/dev/null
   if [[ -x "$FW_BIN" ]]; then
@@ -181,11 +183,11 @@ SHIM
 fi
 
 # 单进程 sanity：超过 1 个则告警（不自动杀，按验收要求先停查日志）
-n=$(pgrep -c -f "[n]ode /home/YOUR_SERVICE_USER/wechat-muse-bridge/bridge/bridge.js" 2>/dev/null) || n=0
+n=$(pgrep -c -f "[n]ode $HOME/wechat-muse-bridge/bridge/bridge.js" 2>/dev/null) || n=0
 if [[ "$n" -gt 1 ]]; then
   note "WARN: bridge.js 进程数=$n（期望 1），请人工检查"
 fi
-nf=$(pgrep -c -f "[n]ode /home/YOUR_SERVICE_USER/wechat-muse-bridge/bridge/profiles/family/bridge.js" 2>/dev/null) || nf=0
+nf=$(pgrep -c -f "[n]ode $HOME/wechat-muse-bridge/bridge/profiles/family/bridge.js" 2>/dev/null) || nf=0
 if [[ "$nf" -gt 1 ]]; then
   note "WARN: family bridge.js 进程数=$nf（期望 1），请人工检查"
 fi

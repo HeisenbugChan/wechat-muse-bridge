@@ -34,4 +34,4 @@ systemctl is-active wechat-muse-bridge.service wechat-muse-bridge-family.service
 
 - 人工导入基准：2026-11-30 16:41 CST；gateway.py v2.3（多了 `hatch_native_auth_device` 同步）是唯一新变量
 - 2026-12-07 18:30 跨过 7 天窗口、12-08 09:30 活到第 8 天、12-10 检查活到第 10 天，三桥 active，12 月 8 日以来无新 401
-- 轮换不等于续命：回包 `Max-Age=2592000` 不能当到期日依据；30 天那份到期会不会再轮换仍未验证，见 `docs/CHANGELOG.md`
+- 轮换不等于续命：回包 `Max-Age=2592000` 不能当到期日依据；30 天那份到期会不会再轮换仍未验证，见 [../../CHANGELOG.md](../../CHANGELOG.md)
