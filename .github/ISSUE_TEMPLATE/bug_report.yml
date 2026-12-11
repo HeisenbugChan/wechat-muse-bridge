@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前请先查阅 [常见问题](https://github.com/HeisenbugChan/wechat-muse-bridge-public/blob/main/docs/FAQ.md) 与 [安全与隐私](https://github.com/HeisenbugChan/wechat-muse-bridge-public/blob/main/SECURITY.md)。
+        提交前请先查阅 [常见问题](https://github.com/HeisenbugChan/wechat-muse-bridge/blob/main/docs/FAQ.md) 与 [安全与隐私](https://github.com/HeisenbugChan/wechat-muse-bridge/blob/main/SECURITY.md)。
         **严禁粘贴真实 Cookie、微信登录态、私钥、个人聊天记录或未脱敏的服务器 IP/路径。**
   - type: dropdown
     id: route

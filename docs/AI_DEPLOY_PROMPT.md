@@ -32,7 +32,7 @@ B 路线：没有自有 VPS 能跑桥，桥只能跑在临时 VM 上（deploymen
 - 微信 iLink 走 VM 原出口代理不动，只分流 muse-cli。
 
 1. 通用安装
-- 克隆 https://github.com/HeisenbugChan/wechat-muse-bridge-public，按 docs/DEPLOY.md 装依赖，跑 scripts/deploy.sh <profile> 建运行目录；已有运行中的桥必须先停掉再动，deploy.sh 自己会拒绝带消费者安装。
+- 克隆 https://github.com/HeisenbugChan/wechat-muse-bridge，按 docs/DEPLOY.md 装依赖，跑 scripts/deploy.sh <profile> 建运行目录；已有运行中的桥必须先停掉再动，deploy.sh 自己会拒绝带消费者安装。
 - 每个 profile 只能有一个消费者；多账号用 scripts/add-account.sh <名字> 建独立 profile（独立对话、独立目录、独立微信扫码），但各 profile 共用同一份 Muse 登录态和计费，换登录态影响所有 profile。
 - 部署前在 bridge/ 跑 npm test，测试不过先修好再装。
 

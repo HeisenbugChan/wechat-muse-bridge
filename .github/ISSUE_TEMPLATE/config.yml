@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: 常见问题与排错（FAQ）
-    url: https://github.com/HeisenbugChan/wechat-muse-bridge-public/blob/main/docs/FAQ.md
+    url: https://github.com/HeisenbugChan/wechat-muse-bridge/blob/main/docs/FAQ.md
     about: 无回复、无附件、提醒未到、401 登录态与转写常见问题排查
   - name: 报告安全漏洞（私密通道）
-    url: https://github.com/HeisenbugChan/wechat-muse-bridge-public/security/advisories/new
+    url: https://github.com/HeisenbugChan/wechat-muse-bridge/security/advisories/new
     about: 疑似凭据泄露或安全边界问题请走私密报告，不要公开发 Issue

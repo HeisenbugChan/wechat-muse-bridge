@@ -9,8 +9,8 @@
 <br />
 <br />
 
-[![构建与测试](https://github.com/HeisenbugChan/wechat-muse-bridge-public/actions/workflows/ci.yml/badge.svg)](https://github.com/HeisenbugChan/wechat-muse-bridge-public/actions/workflows/ci.yml)
-[![版本发布](https://img.shields.io/github/v/release/HeisenbugChan/wechat-muse-bridge-public?display_name=tag&color=5E6AD2)](https://github.com/HeisenbugChan/wechat-muse-bridge-public/releases)
+[![构建与测试](https://github.com/HeisenbugChan/wechat-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/HeisenbugChan/wechat-muse-bridge/actions/workflows/ci.yml)
+[![版本发布](https://img.shields.io/github/v/release/HeisenbugChan/wechat-muse-bridge?display_name=tag&color=5E6AD2)](https://github.com/HeisenbugChan/wechat-muse-bridge/releases)
 [![Node.js 22.13+](https://img.shields.io/badge/Node.js-%E2%89%A522.13-07C160)](docs/DEPLOY.md)
 [![部署路线](https://img.shields.io/badge/Deploy-Direct_%7C_Muse_VM-6B7280)](deployments/README.md)
 [![非商业许可](https://img.shields.io/badge/License-PolyForm_Noncommercial-2563eb)](LICENSE)
@@ -159,8 +159,8 @@
 ### 安装步骤
 
 ```bash
-git clone https://github.com/HeisenbugChan/wechat-muse-bridge-public.git
-cd wechat-muse-bridge-public
+git clone https://github.com/HeisenbugChan/wechat-muse-bridge.git
+cd wechat-muse-bridge
 export REPO="$(pwd)"
 bash scripts/deploy.sh default
 ```
@@ -202,7 +202,7 @@ bash scripts/deploy.sh default
 | 查看日常命令与使用限制 | [日常工具](docs/DAILY_TOOLS.md) |
 | 升级、备份、回滚与排错 | [升级与回滚](docs/UPGRADE.md) · [常见问题](docs/FAQ.md) |
 | 手机端真实验收与历史快照 | [验收指南](docs/ACCEPTANCE.md) · [v1.0.0 验收快照](docs/ACCEPTANCE_v1.0.0.md) |
-| 查看版本演进与迭代计划 | [更新记录](CHANGELOG.md) · [版本规划](docs/ROADMAP.md) · [Releases](https://github.com/HeisenbugChan/wechat-muse-bridge-public/releases) |
+| 查看版本演进与迭代计划 | [更新记录](CHANGELOG.md) · [版本规划](docs/ROADMAP.md) · [Releases](https://github.com/HeisenbugChan/wechat-muse-bridge/releases) |
 | 交给支持 Skill 的助手运维 | [运维 Skill](skills/wechat-muse-bridge/SKILL.md) |
 | 贡献代码与报告安全问题 | [贡献指南](CONTRIBUTING.md) · [安全与隐私](SECURITY.md) |
 

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提出前请先浏览 [版本规划](https://github.com/HeisenbugChan/wechat-muse-bridge-public/blob/main/docs/ROADMAP.md) 中的“明确不做”清单（不做多模型抽象、不做自动更新、不接非官方注入协议）。
+        提出前请先浏览 [版本规划](https://github.com/HeisenbugChan/wechat-muse-bridge/blob/main/docs/ROADMAP.md) 中的“明确不做”清单（不做多模型抽象、不做自动更新、不接非官方注入协议）。
   - type: textarea
     id: problem
     attributes:
