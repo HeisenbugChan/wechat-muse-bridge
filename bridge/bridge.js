@@ -759,7 +759,7 @@ class ProgressNotifier {
   async notify(text) {
     if (this.stopped) return;
     const row = getTask(this.messageId);
-    if (!row || ['sent','failed','unknown','timeout'].includes(row.status)) return;
+    if (!row || ['replied','sent','failed','unknown','timeout'].includes(row.status)) return;
     // 修复9：节流 - 距上次不足30秒不发送
     const now = Date.now();
     if (now - this.lastSentAt < 30000 && this.stageCount > 0) return;
@@ -2107,6 +2107,12 @@ async function sendReply(account, row, taskSignal, fileResults = []) {
   if (fileResults.some(r => r.status !== "ok")) {
     cleanedText = cleanedText.replace(/正在发给你|已经发给你|已发给你|已发送给你|已发送|已发出/g, "已生成");
   }
+  const missingEntries = fileResults.filter((r) => r.reason === "missing");
+  if (missingEntries.length > 0) {
+    const missingNames = missingEntries.map((r) => r.file || "附件").join("、");
+    const missingNote = `（注：附件 ${missingNames} 未同步到桥端本地，未能发出，请确认文件已写入桥所在机器的任务目录后重试。）`;
+    cleanedText = cleanedText ? `${cleanedText}\n\n${missingNote}` : missingNote;
+  }
   // P2：纯文件清理后若文字为空，跳过文字发送（附件已单独发出）
   if (!cleanedText) {
     log("INFO", `任务 ${row.message_id} 文字清理后为空，跳过文字发送（附件已处理）`);
@@ -2183,7 +2189,7 @@ async function sendNotice(account, row, text) {
 // 任务总超时 8 分钟：计时起点为 runTask 开始（t0），覆盖 runTaskInner 全流程：
 //   媒体处理 → baseline → CLI提交（60s）→ 等待回复（180s）→ 文件回传 → 发送
 // 超时可取消卡住的本地子进程/等待并释放队列；回复归属校验、去重、发送失败策略不变
-async function runTask(id, account) {
+async function runTask(id, account, opts = {}) {
   // 自动归档：提交 Muse 前必须确保会话已解归档；失败按 failed 处理，
   // 绝不强行 send（归档态 send 会被平台吞消息，2026-10-20 实测）。
   if (config.auto_archive) {
@@ -2209,7 +2215,7 @@ async function runTask(id, account) {
     log("ERROR", `任务 ${id} 总超时 ${config.task_total_timeout_ms / 1000}s，强制终止`);
   }, config.task_total_timeout_ms);
   try {
-    const taskPromise = runTaskInner(id, account, taskController.signal);
+    const taskPromise = runTaskInner(id, account, taskController.signal, opts);
     const timeoutPromise = new Promise((_, reject) => {
       const onAbort = () => reject(new Error("task total timeout"));
       if (taskController.signal.aborted) onAbort();
@@ -2245,7 +2251,7 @@ async function runTask(id, account) {
   }
 }
 
-async function runTaskInner(id, account, taskSignal) {
+async function runTaskInner(id, account, taskSignal, opts = {}) {
   const row = getTask(id);
   if (!row || row.status !== "received" || taskSignal.aborted) return;
   // 延迟测量：各阶段耗时（用户验收要求）
@@ -2472,6 +2478,7 @@ async function runTaskInner(id, account, taskSignal) {
   db.prepare(
     "UPDATE tasks SET reply_text = ?, status = ?, updated_at = ? WHERE message_id = ?",
   ).run(reply.text, "replied", Date.now(), id);
+  try { opts?.onReplyFound?.(); } catch { /* ignore */ }
   log(
     "INFO",
     `任务 ${id} 取得最终回复 (via=${reply.via}, ${reply.text.length}字)`,
@@ -2492,6 +2499,16 @@ async function runTaskInner(id, account, taskSignal) {
   recordFiles();
   {
     const returnedFiles = extractReturnedFilePath(reply.text, id);
+    const claimedFiles = [];
+    for (const m of (reply.text ?? "").matchAll(/生成文件：([^\s"'<>\n]+)/g)) {
+      if (m[1] && !claimedFiles.includes(m[1])) claimedFiles.push(m[1]);
+    }
+    const returnedResolved = new Set(returnedFiles.map((p) => path.resolve(p)));
+    const missingFiles = claimedFiles.filter((p) => !returnedResolved.has(path.resolve(p)));
+    const hasBodyText = typeof cleanReplyForWechat === "function"
+      ? Boolean(cleanReplyForWechat(reply.text, id, returnedFiles))
+      : false;
+    const mediaCaption = hasBodyText ? "" : "文件已生成。";
     if (returnedFiles.length > 0) {
       log("INFO", `任务 ${id} 检测到 ${returnedFiles.length} 个回传文件`);
       const row = getTask(id);
@@ -2515,7 +2532,7 @@ async function runTaskInner(id, account, taskSignal) {
             id,
             fp,
             isImage ? 2 : 4,
-            "文件已生成。",
+            mediaCaption,
             taskSignal,
           );
           result.status = "ok";
@@ -2527,6 +2544,19 @@ async function runTaskInner(id, account, taskSignal) {
         }
         recordFiles();
       }
+    }
+    if (missingFiles.length > 0) {
+      const missingNames = missingFiles.map((fp) => path.basename(fp) || "未命名文件");
+      log("WARN", `任务 ${id} 回复声称生成文件但桥端本地未找到(${missingNames.length}个): ${missingNames.join("、")}`);
+      for (const name of missingNames) {
+        fileResults.push({
+          file: name,
+          status: "failed",
+          reason: "missing",
+          error: "桥端本地未找到该文件",
+        });
+      }
+      recordFiles();
     }
   }
   // R1: 发送文字前再次检查（文件回传循环可能耗时）
@@ -2545,11 +2575,13 @@ async function runTaskInner(id, account, taskSignal) {
     setStatusIfNotFinal(id, outcome, errors ? { error: `附件交付: ${errors}` } : outcome === "unknown" ? { error: "交付结果不明确，不自动重发" } : {});
   }
   // 文件结果影响最终状态：不能仅因文字成功就记为完成
-  const failedFiles = fileResults.filter((r) => r.status === "failed");
+  const failedUploadFiles = fileResults.filter((r) => r.status === "failed" && r.reason !== "missing");
+  const unnotifiedMissing = textResult === "sent" ? [] : fileResults.filter((r) => r.reason === "missing");
+  const noticeFiles = [...failedUploadFiles, ...unnotifiedMissing];
   // P2：统一收尾决定最终 status
   // 优先级：timeout（已由外层处理）> 文件失败 > 文字失败 > 全部成功
-  if (failedFiles.length > 0) {
-    const names = failedFiles.map((r) => r.file).join("、");
+  if (noticeFiles.length > 0) {
+    const names = noticeFiles.map((r) => r.file).join("、");
     const errmsg = `文件回传失败: ${names}`;
     // 条件更新，防止覆盖已标记的 timeout
     log("ERROR", `任务 ${id} ${errmsg}`);
@@ -2917,7 +2949,7 @@ async function handleMessage(msg, account) {
       const res = await sendTextDirect(account, from, contextToken, id, 'retry-created', reply);
       setStatus(id, res, { reply_text: reply });
       progress.start(typing.active ? (config.progress_first_delay_ms ?? 25000) : 10000);
-      await runTask(result.newId, account);
+      await runTask(result.newId, account, { onReplyFound: () => progress.stop() });
     } finally {
       typing.stop();
       progress.stop();
@@ -3006,7 +3038,7 @@ async function handleMessage(msg, account) {
         return;
       }
     }
-    await runTask(id, account);
+    await runTask(id, account, { onReplyFound: () => progress.stop() });
   } finally {
     typing.stop();
     progress.stop(); // 终态后不再发送通知

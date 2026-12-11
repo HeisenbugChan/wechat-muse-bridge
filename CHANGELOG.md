@@ -9,6 +9,7 @@
 - **解归档瞬时 502/503/504 重试与方案 A 降冷启**：`bridge.js` 仅针对解归档链路增加最多 2 次短退避重试（`1.5s → 3s`，401 立即失败不重试，归档函数保持交由 10 分钟兜底）；精简归档状态二次复核与同一活跃窗口重复查询；`muse-cli/gateway.py` 增加 `vm_id`（300s）/ `access_token`（180s）短 TTL 缓存（权限 `600`，遇 `401/404/502` 立即清缓存回源重试，且写回轮换 Cookie 后自动刷新缓存指纹，确保持续触发 `api/auth/check`）。
 - **`cliReply` 快路径与渐进轮询**：利用 `muse-cli send --wait 30` 已返回的 `reply` 对象（校验 `seq > baseline`、结束标记、剥离非空与文件自洽后）跳过冗余 `waitForReply` 冷启；常规轮询改为渐进间隔 `1.5s → 2s → 3s → 4s`。
 - **微信原生“正在输入…”与温和排版清洗**：接入内置 SDK 的 `WeixinConfigManager` + `sendTyping`（收消息即刻触发并续期、终态取消），`ProgressNotifier` 首条文字气泡在输入态生效时推迟至 25s；`cleanReplyForWechat` 仅在非 `markdown` 偏好下将 `[文字](https://...)` 转为 `文字 (https://...)` 并剥离 `#` / `**` / `~~`（保护代码块、完整 URL，严禁清洗单 `_` 与单 `*`）。
+- **附件缺漏告警与进度/文案打磨**：回复声称 `生成文件：` 但桥端本地找不到文件时记录 `WARN` 并向用户明确提示“未同步到桥端本地，未能发出”（任务标 `failed`，不再静默删路径假装送达）；取得 Muse 回复后立即停止 `ProgressNotifier` 避免出图前夕误弹进度气泡；当任务带有文字正文时省略附件前的固定“文件已生成。”冗余文案。
 - **测试与 CI**：新增 `tests/v120-optimizations.test.mjs` 与 `tests/test_gateway_cache.py` 并纳入 GitHub Actions CI。
 
 ## 1.1.0 — 2026-12-11

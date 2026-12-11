@@ -364,3 +364,122 @@ test('deploy.sh is_bridge_pid_alive rejects stale non-bridge or TID pidfile', ()
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ===== 8. 缺文件明确提醒 + 拿到回复即停进度定时器 + 有正文时省略"文件已生成。" =====
+test('runTaskInner warns and notifies on missing claimed file, stops progress on reply, and omits redundant caption', async () => {
+  const dbCode = bridgeSrc.slice(bridgeSrc.indexOf('function openDb'), bridgeSrc.indexOf('// 附件媒体处理'));
+  const replyCode = bridgeSrc.slice(bridgeSrc.indexOf('function cleanReplyForWechat'), bridgeSrc.indexOf('/** 通知类短消息'));
+  const taskCode = bridgeSrc.slice(bridgeSrc.indexOf('async function runTaskInner'), bridgeSrc.indexOf('async function handleMessage'));
+
+  const { DatabaseSync } = await import('node:sqlite');
+
+  async function runScenario({ replyText, existingFiles = [] }) {
+    const logs = [];
+    const mediaCaptions = [];
+    const sentTexts = [];
+    const notices = [];
+    const events = [];
+    const scope = vm.createContext({
+      db: undefined,
+      DatabaseSync,
+      DB_PATH: ':memory:',
+      fs: { existsSync: () => true, chmodSync: () => {}, mkdirSync: () => {} },
+      MEDIA_DIR: '/tmp/fake-media',
+      log: (lvl, msg) => logs.push([lvl, msg]),
+      redact: String,
+      path,
+      stopping: false,
+      config: { muse_cli_path: 'mock', cli_reply_fastpath: false },
+      markerFor: (id) => `任务${id}回复完毕。`,
+      buildMuseText: (t) => t,
+      getMaxSeq: async () => 1,
+      execFileAsync: async () => ({ stdout: JSON.stringify({ sent: true, stream: 1 }) }),
+      waitForReply: async () => ({ ok: true, text: replyText, via: 'marker' }),
+      extractReturnedFilePath: () => existingFiles,
+      isNetworkError: () => false,
+      sendMediaReply: async (_acc, _to, _ctx, _id, _fp, _mt, caption) => {
+        events.push('sendMediaReply');
+        mediaCaptions.push(caption);
+      },
+      sendOnce: async (_acc, _to, text) => {
+        events.push('sendOnce');
+        sentTexts.push(text);
+        return 'sent';
+      },
+      sendNotice: async (_acc, _row, text) => {
+        notices.push(text);
+        return 'sent';
+      },
+      sleep: async () => {},
+      splitText: (t) => [t],
+      setTimeout,
+      clearTimeout,
+    });
+    scope.runMuseCli = (args, opts) => scope.execFileAsync(scope.config.muse_cli_path, args, opts);
+    vm.runInContext(dbCode + '\n' + replyCode + '\n' + taskCode, scope);
+    scope.openDb();
+    scope.db.prepare('INSERT INTO tasks(message_id,status,text,from_user_id,context_token,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
+      .run('tmiss', 'received', '生成天气图', 'u1', 'ctx1', 0, 0);
+
+    await scope.runTaskInner('tmiss', {}, new AbortController().signal, {
+      onReplyFound: () => events.push('onReplyFound'),
+    });
+    const row = scope.db.prepare('SELECT * FROM tasks WHERE message_id = ?').get('tmiss');
+
+    // ProgressNotifier skips sending once task status reaches 'replied'
+    let lateNotifySent = false;
+    scope.sendOnce = async () => { lateNotifySent = true; return 'sent'; };
+    scope.db.prepare('UPDATE tasks SET status = ? WHERE message_id = ?').run('replied', 'tmiss');
+    const prog = vm.runInContext('new ProgressNotifier({}, "u1", "ctx1", "tmiss")', scope);
+    await prog.notify('已收到，正在处理中，请稍候。');
+
+    scope.db.close();
+    return { logs, mediaCaptions, sentTexts, notices, events, row, lateNotifySent };
+  }
+
+  // Case 1: Claimed file missing on bridge + body text present
+  const missingWithBody = await runScenario({
+    replyText: '做好了，明天多云。\n生成文件：/tmp/fake-media/tmiss/weather.png\n任务tmiss回复完毕。',
+    existingFiles: [],
+  });
+  assert.ok(missingWithBody.logs.some(([lvl, msg]) => lvl === 'WARN' && msg.includes('weather.png')));
+  assert.equal(missingWithBody.sentTexts.length, 1);
+  assert.ok(missingWithBody.sentTexts[0].includes('做好了，明天多云。'));
+  assert.ok(missingWithBody.sentTexts[0].includes('未同步到桥端本地'));
+  assert.equal(missingWithBody.notices.length, 0);
+  assert.equal(missingWithBody.row.status, 'failed');
+  assert.equal(missingWithBody.row.send_receipt, 'failed');
+  assert.deepEqual(JSON.parse(missingWithBody.row.file_send_results), [
+    { file: 'weather.png', status: 'failed', reason: 'missing', error: '桥端本地未找到该文件' },
+  ]);
+  assert.equal(missingWithBody.events[0], 'onReplyFound');
+  assert.equal(missingWithBody.lateNotifySent, false);
+
+  // Case 2: Claimed file missing on bridge + file-only reply (no body text)
+  const missingFileOnly = await runScenario({
+    replyText: '生成文件：/tmp/fake-media/tmiss/only.png\n任务tmiss回复完毕。',
+    existingFiles: [],
+  });
+  assert.equal(missingFileOnly.sentTexts.length, 1);
+  assert.ok(missingFileOnly.sentTexts[0].includes('only.png'));
+  assert.ok(missingFileOnly.sentTexts[0].includes('未同步到桥端本地'));
+  assert.equal(missingFileOnly.row.status, 'failed');
+
+  // Case 3: File exists + body text present -> caption is "", onReplyFound fires before sendMediaReply/sendOnce
+  const existingWithBody = await runScenario({
+    replyText: '图片已生成。\n生成文件：/tmp/fake-media/tmiss/weather.png\n任务tmiss回复完毕。',
+    existingFiles: ['/tmp/fake-media/tmiss/weather.png'],
+  });
+  assert.deepEqual(existingWithBody.mediaCaptions, ['']);
+  assert.deepEqual(existingWithBody.events, ['onReplyFound', 'sendMediaReply', 'sendOnce']);
+  assert.equal(existingWithBody.row.status, 'sent');
+
+  // Case 4: File exists + file-only reply -> caption stays "文件已生成。"
+  const existingFileOnly = await runScenario({
+    replyText: '生成文件：/tmp/fake-media/tmiss/weather.png\n任务tmiss回复完毕。',
+    existingFiles: ['/tmp/fake-media/tmiss/weather.png'],
+  });
+  assert.deepEqual(existingFileOnly.mediaCaptions, ['文件已生成。']);
+  assert.equal(existingFileOnly.sentTexts.length, 0);
+  assert.equal(existingFileOnly.row.status, 'sent');
+});
