@@ -1,0 +1,29 @@
+[Unit]
+Description=WeChat <-> Muse bridge (iLink long-poll + muse-cli)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/YOUR_SERVICE_USER/wechat-muse-bridge/bridge
+ExecStart=/usr/bin/node /home/YOUR_SERVICE_USER/wechat-muse-bridge/bridge/bridge.js
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+Environment=HOME=/home/YOUR_SERVICE_USER
+Environment=NODE_USE_ENV_PROXY=1
+# NOTE: egress proxy password rotates per session, so a hardcoded credential
+# goes stale. The proxy accepts unauthenticated requests from this network;
+# use the bare host:port (stable) instead of a credential snapshot.
+Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
+Environment=HTTPS_PROXY=http://hatch-egress-proxy:3128
+Environment=ALL_PROXY=http://hatch-egress-proxy:3128
+Environment=http_proxy=http://hatch-egress-proxy:3128
+Environment=https_proxy=http://hatch-egress-proxy:3128
+Environment=all_proxy=http://hatch-egress-proxy:3128
+Environment=NO_PROXY=localhost,127.0.0.1,::1,198.19.0.1,198.19.0.2
+Environment=no_proxy=localhost,127.0.0.1,::1,198.19.0.1,198.19.0.2
+
+[Install]
+WantedBy=multi-user.target

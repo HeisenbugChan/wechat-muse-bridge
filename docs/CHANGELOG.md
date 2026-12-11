@@ -1,5 +1,32 @@
 # 变更记录
 
+## 2026-12-07 — 迁移到自有 VPS 直连；两版部署分目录保留
+
+背景：临时 VM 会被替换、`/etc` 会丢，靠隧道 + 看门狗续命；12-07 11:35–11:36 冷切换到自有 VPS后，桥以普通用户直连 muse.ai 跑，隧道和看门狗都不再需要。本次把两版部署分目录留在同一仓库（见 `deployments/README.md`）：`deployments/direct/` 是当前生产，`deployments/vm-tunnel/` 是 2026-11-20 的 VM 版留档；共享代码 `bridge/bridge.js` 与 `muse-cli/gateway.py` 仍在根目录，两版共用。
+
+### 1. 直连版（当前生产）
+
+- 直连 muse.ai，无隧道、无包装脚本、无 drop-in；三个 unit（主号、家人、家人 2）均为 `Restart=on-failure`，`StartLimitIntervalSec=600` / `StartLimitBurst=3`，`MemoryMax=250M`，`CPUQuota=40%`；模板里的用户名是 `YOUR_SERVICE_USER` 占位符。
+- 不装 faster-whisper，微信语音走微信自带转写；Node 22.13+，Python 3.11+ venv。
+- 已知缺口：直连版上无任何巡检或告警，401 连败触发 systemd 熔断后会静默停机，只有查日志才知道。
+- 验证（2026-12-07 11:35）：主桥预热 4.1s、家人桥 3.8s，两桥 active、无 401；12-10 检查三桥 active，12 月 8 日以来无新 401。
+
+### 2. 共享代码同步到生产版
+
+- `bridge/bridge.js`：从 GitHub 上 10-11 的旧版同步到 11-30 的生产版，含空标记兜底（10-13）、自动归档（10-20）、muse-cli 调用串行化与轮换日志捡回、isPidAlive 的 Tgid 判定修复（11-12）。
+- `muse-cli/gateway.py`：从 11-20 版升到 v2.3，见 `muse-cli/README.md`；两版部署共用同一份 v2.3。
+
+### 3. Cookie 实测（截至 2026-12-10，别当成保证）
+
+- 人工导入基准 2026-11-30 16:41 CST；v2.3 多了 `hatch_native_auth_device` 同步，是唯一新变量。
+- 12-07 18:30 跨过 7 天窗口、12-08 09:30 活到第 8 天、12-10 检查活到第 10 天。轮换不等于续命，回包 `Max-Age=2592000` 不能当到期日依据；30 天那份到期会不会再轮换仍未验证。
+- 12-18 的轮换观察 cron 已在 12-07 停用（正文还是 VM/隧道写法），长期预警周期待定，锚点仍是人工导入时间。
+
+### 安全说明
+
+- 本次仍不提交 `cookies.txt`、私钥、`config.json`、`*.db`；直连版的 unit 模板里只有 `YOUR_SERVICE_USER` 占位符，无真实 IP、端口、cookie 值。
+- 仓库根目录还留着 VM 时代的隧道文件，是历史遗留，与 `deployments/vm-tunnel/` 是同一份内容，以后清理时再删。
+
 ## 2026-11-20 — 网络分流修复与 cookie 自动保存
 
 背景：2026-11-13 桥因 cookie 过期（401）停摆；11-20 重新导出

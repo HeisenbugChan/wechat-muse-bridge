@@ -27,6 +27,7 @@ const DB_PATH = path.join(BRIDGE_DIR, "tasks.db");
 const PID_PATH = path.join(BRIDGE_DIR, "bridge.pid");
 const LOG_DIR = path.join(BRIDGE_DIR, "logs");
 const LOG_PATH = path.join(LOG_DIR, "bridge.log");
+const PROFILE = BRIDGE_DIR.includes("/profiles/family") ? "family" : "main";
 const OLD_BRIDGE_STATE = path.join(
   os.homedir(),
   "workspace",
@@ -96,6 +97,7 @@ function loadConfig() {
     // 各阶段子超时：CLI 60s、单次history 15s、等待回复 180s、媒体下载 120s（独立）
     task_total_timeout_ms: 480000,
     muse_timeout_ms: 180000,
+    auto_archive: false, // 自动归档总开关（2026-10-20 派工单）：默认关，profile config 显式开启
     muse_poll_interval_ms: 4000,
     history_limit: 50,
     history_call_timeout_ms: 15000, // 单次 history 调用超时 15 秒，可取消
@@ -1302,7 +1304,18 @@ async function sendMediaReply(account, to, contextToken, taskId, filePath, media
 function isPidAlive(pid) {
   try {
     process.kill(pid, 0);
-    return true;
+  } catch {
+    return false;
+  }
+  try {
+    // 线程 TID 与进程共享同一份 cmdline（本机内核实测：线程 cmdline 与主进程相同），
+    // 只查 cmdline 分辨不出 TID；再核对 /proc/<pid>/status 的 Tgid 必须等于 pid 本身，
+    // 即只认进程主线程，线程 TID 一律判 stale。
+    const status = fs.readFileSync(`/proc/${pid}/status`, "utf-8");
+    const m = status.match(/^Tgid:\s*(\d+)$/m);
+    if (!m || Number(m[1]) !== pid) return false;
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf-8");
+    return cmdline.includes("bridge.js");
   } catch {
     return false;
   }
@@ -1498,9 +1511,61 @@ function stripMarker(t, taskId) {
   const i = t.lastIndexOf(marker);
   return (i >= 0 ? t.slice(0, i) : t).trimEnd();
 }
+/**
+ * P3 2026-10-13 空标记兜底（历史故障回归）：
+ * 助手回复被 <message_break/> + widget 卡片拆成多个气泡时，结束标记可能落在一个
+ * 独立气泡里（history 里标记所在消息只有标记本身）。此时 stripMarker 截断后为空，
+ * 若直接返回空文本，整条回复会被判空丢弃（"文字清理后为空，跳过文字发送"），
+ * 用户实际收不到任何消息。
+ * 兜底：标记消息截空时，回退拼接本轮次（baseline 之后、标记消息之前）所有
+ * message.assistant 正文气泡，保证正文不丢失。widget 类 delta.* 事件不参与拼接。
+ */
+function extractMarkedReply(events, baseline, marked, taskId) {
+  const main = stripMarker(marked.text, taskId).trim();
+  if (main) return { text: main, via: "marker" };
+  const genericMarker = /任务\d+回复完毕。/g;
+  const parts = [];
+  for (const ev of events) {
+    if (ev.event_name !== "message.assistant") continue;
+    const seq = ev.seq ?? 0;
+    if (seq <= baseline || seq >= marked.seq) continue;
+    const p = ev.payload ?? {};
+    let t = p.display_text ?? p.content ?? "";
+    t = stripMarker(t, taskId).replace(genericMarker, "").trim();
+    if (t) parts.push({ seq, t });
+  }
+  parts.sort((a, b) => a.seq - b.seq);
+  const text = parts.map(p => p.t).join("\n\n");
+  return text ? { text, via: "marker+prev" } : { text: "", via: "marker" };
+}
+// muse-cli 统一入口：透传调用方身份（main/family）给轮换日志，并把子进程
+// stderr 里的轮换提示捡回 bridge.log（成功时 execFile 默认丢弃 stderr）。
+// 只转发含 "rotated" 的行，绝不原样输出整段 stderr；错误原样上抛，
+// 调用方的 e.stderr 处理不受影响。
+// 进程内串行化所有 muse-cli 调用：任务轮询与 30s/60s 定时器不再并发。
+// 链尾吞掉单次调用的错误：本次调用方仍能拿到 reject，但队列本身不断，
+// 一次超时不会把后续所有任务和定时器永久卡死。
+let museCliQueue = Promise.resolve();
+
+async function runMuseCli(args, opts) {
+  const task = museCliQueue.then(() => runMuseCliInner(args, opts));
+  museCliQueue = task.catch(() => {});
+  return task;
+}
+
+async function runMuseCliInner(args, opts) {
+  const out = await execFileAsync(config.muse_cli_path, args, {
+    ...opts,
+    env: { ...process.env, ...(opts && opts.env), MUSE_CLI_CALLER: PROFILE },
+  });
+  for (const line of String(out.stderr || "").split("\n")) {
+    if (line.includes("rotated")) log("INFO", `muse-cli: ${line.trim()}`);
+  }
+  return out;
+}
+
 async function getHistoryRaw(limit, abortSignal) {
-  const out = await execFileAsync(
-    config.muse_cli_path,
+  const out = await runMuseCli(
     [
       "history",
       "--thread",
@@ -1550,6 +1615,181 @@ async function warmupMuse() {
     throw new Error(`Muse 连接预热失败（${dt}s）: ${e.message}，桥接拒绝启动`);
   }
 }
+// ---------------------------------------------------------------------------
+// 自动归档（2026-10-20 派工单 work-order-auto-archive-20261020）
+// 平台实测行为：归档会话只读（sessions.get 显示 can_send_messages=false、
+// read_only_reason=archived），muse-cli send 返回 sent:true 但消息被吞、不进
+// 会话。因此桥会话常态保持归档（在用户列表中隐藏），仅在任务窗口内解归档：
+// - runTask 提交 Muse 前必须确保已解归档；解归档失败则任务按 failed 处理
+//   并记 "unarchive failed"，绝不强行 send（会重演吞消息）；
+// - 任务终态后延迟 60s 归档：相邻任务共用解归档窗口（窗口合并），期间有新
+//   任务则计时取消；
+// - 巡检兜底（每 60s）：已解归档、无未终态任务、且持续超过 10 分钟才归档；
+//   有未终态任务时严禁归档（maybeArchiveSession 内查 DB 双保险）；
+// - 归档失败不重试死循环，记 WARN 留给巡检兜底；
+// - 每次解归档/归档各记一行日志（session、关联任务、结果），供主窗口复核。
+// 仅作用于本 profile 的 weixin_session_id；两个 profile 进程独立、互不串扰。
+// ---------------------------------------------------------------------------
+const ARCHIVE_IDLE_DELAY_MS = 60000; // 终态后延迟归档（窗口合并）
+const ARCHIVE_WATCHDOG_IDLE_MS = 10 * 60000; // 巡检兜底的最短未归档时长
+let sessionArchivedAssumed = null; // null=未知，true/false=已确认的实际状态
+let sessionUnarchivedSince = null; // 最近一次确认进入未归档状态的时间
+let archiveOpChain = Promise.resolve(); // 串行化全部归档/解归档操作，防并发竞态
+let pendingArchiveTimer = null;
+
+function queueArchiveOp(fn) {
+  const run = archiveOpChain.then(fn, fn);
+  archiveOpChain = run.catch(() => {});
+  return run;
+}
+
+async function cliSessionGetArchived() {
+  const out = await runMuseCli(
+    ["raw", "sessions.get", "--param", `id=${config.weixin_session_id}`],
+    { timeout: 30000, maxBuffer: 1024 * 1024 },
+  );
+  const parsed = JSON.parse(out.stdout);
+  if (!parsed?.result || typeof parsed.result.archived !== "boolean")
+    throw new Error("sessions.get 返回缺少 archived 字段");
+  return parsed.result.archived;
+}
+
+async function cliSessionSetArchived(target) {
+  const verb = target ? "session-archive" : "session-unarchive";
+  await runMuseCli([verb, config.weixin_session_id], {
+    timeout: 30000,
+    maxBuffer: 1024 * 1024,
+  });
+  // 以平台实际状态复核为准，不只信命令返回
+  const now = await cliSessionGetArchived();
+  if (now !== target)
+    throw new Error(`${verb} 后状态未变更（archived=${now}）`);
+}
+
+function countOpenTasks() {
+  return db
+    .prepare(
+      "SELECT COUNT(*) AS c FROM tasks WHERE status IN ('received','running','replied')",
+    )
+    .get().c;
+}
+
+/** 确保本会话已解归档；成功返回 true。失败返回 false（调用方必须中止任务）。 */
+async function ensureSessionUnarchived(taskId) {
+  if (!config.auto_archive) return true;
+  cancelPendingArchive();
+  return queueArchiveOp(async () => {
+    try {
+      // 每窗口实查一次平台状态，外部（用户/主窗口）改动也能自愈
+      let archived = null;
+      try {
+        archived = await cliSessionGetArchived();
+      } catch {
+        archived = null; // 查询失败不直接判死，按未知继续尝试解归档
+      }
+      if (archived === false) {
+        sessionArchivedAssumed = false;
+        if (!sessionUnarchivedSince) sessionUnarchivedSince = Date.now();
+        return true;
+      }
+      await cliSessionSetArchived(false);
+      sessionArchivedAssumed = false;
+      sessionUnarchivedSince = Date.now();
+      log(
+        "INFO",
+        `自动归档: session-unarchive 成功 session=${config.weixin_session_id} task=${taskId ?? "-"}`,
+      );
+      return true;
+    } catch (e) {
+      log(
+        "ERROR",
+        `自动归档: unarchive failed session=${config.weixin_session_id} task=${taskId ?? "-"}: ${redact(e.message)}`,
+      );
+      return false;
+    }
+  });
+}
+
+/** 无未终态任务时归档；有任务必跳过（红线）。失败不重试，留给巡检兜底。 */
+async function maybeArchiveSession(reason) {
+  if (!config.auto_archive) return;
+  return queueArchiveOp(async () => {
+    if (sessionArchivedAssumed === true) return;
+    let open = 0;
+    try {
+      open = countOpenTasks();
+    } catch {
+      return; // DB 异常时宁可不归档
+    }
+    if (open > 0) {
+      log(
+        "INFO",
+        `自动归档: 仍有 ${open} 个未终态任务，跳过归档 (${reason})`,
+      );
+      return;
+    }
+    try {
+      await cliSessionSetArchived(true);
+      sessionArchivedAssumed = true;
+      sessionUnarchivedSince = null;
+      log(
+        "INFO",
+        `自动归档: session-archive 成功 session=${config.weixin_session_id} (${reason})`,
+      );
+    } catch (e) {
+      log(
+        "WARN",
+        `自动归档: archive failed (${reason}): ${redact(e.message)}，留待巡检兜底`,
+      );
+    }
+  });
+}
+
+function cancelPendingArchive() {
+  if (pendingArchiveTimer) {
+    clearTimeout(pendingArchiveTimer);
+    pendingArchiveTimer = null;
+  }
+}
+
+/** 任务终态后调用：延迟 ARCHIVE_IDLE_DELAY_MS 尝试归档，合并相邻任务窗口。 */
+function scheduleArchiveAfterIdle(reason) {
+  if (!config.auto_archive) return;
+  cancelPendingArchive();
+  pendingArchiveTimer = setTimeout(() => {
+    pendingArchiveTimer = null;
+    maybeArchiveSession(reason).catch(() => {});
+  }, ARCHIVE_IDLE_DELAY_MS);
+  pendingArchiveTimer.unref?.();
+}
+
+/** 启动时同步平台实际归档状态，并挂巡检兜底定时器。 */
+async function initAutoArchive() {
+  if (!config.auto_archive) return;
+  try {
+    sessionArchivedAssumed = await cliSessionGetArchived();
+    if (sessionArchivedAssumed === false)
+      sessionUnarchivedSince = Date.now();
+    log(
+      "INFO",
+      `自动归档: 启动状态 archived=${sessionArchivedAssumed} session=${config.weixin_session_id}`,
+    );
+  } catch (e) {
+    log(
+      "WARN",
+      `自动归档: 启动状态查询失败: ${redact(e.message)}（首次任务时实查处理）`,
+    );
+  }
+  scheduleArchiveAfterIdle("startup idle");
+  setInterval(() => {
+    if (stopping) return;
+    if (sessionArchivedAssumed !== false || !sessionUnarchivedSince) return;
+    if (Date.now() - sessionUnarchivedSince < ARCHIVE_WATCHDOG_IDLE_MS)
+      return;
+    maybeArchiveSession("watchdog >10min idle").catch(() => {});
+  }, 60000).unref?.();
+}
+
 /** 在 history 中找 seq > baseline、带本任务结束标记的最新 assistant 回复 */
 function findMarkedReply(events, baseline, taskId) {
   const marker = markerFor(taskId);
@@ -1625,8 +1865,10 @@ async function waitForReply(id, baseline, taskSignal) {
       // 唯一认领依据：本任务的有效结束标记（三重约束：--thread 会话 + seq>baseline + 任务 ID）
       // 严格归属校验：迟到回复不能被后续任务认领，无标记不兜底
       const marked = findMarkedReply(events, baseline, id);
-      if (marked)
-        return { ok: true, text: stripMarker(marked.text, id), via: "marker" };
+      if (marked) {
+        const r = extractMarkedReply(events, baseline, marked, id);
+        return { ok: true, text: r.text, via: r.via };
+      }
       for (const ev of events) {
         if ((ev.seq ?? 0) <= baseline) continue;
         if ((ev.seq ?? 0) > maxSeqSeen) {
@@ -1844,6 +2086,25 @@ async function sendNotice(account, row, text) {
 //   媒体处理 → baseline → CLI提交（60s）→ 等待回复（180s）→ 文件回传 → 发送
 // 超时可取消卡住的本地子进程/等待并释放队列；回复归属校验、去重、发送失败策略不变
 async function runTask(id, account) {
+  // 自动归档：提交 Muse 前必须确保会话已解归档；失败按 failed 处理，
+  // 绝不强行 send（归档态 send 会被平台吞消息，2026-10-20 实测）。
+  if (config.auto_archive) {
+    const unarchived = await ensureSessionUnarchived(id);
+    if (!unarchived) {
+      setFailed(id, "unarchive failed: 会话解归档失败，未提交 Muse");
+      try {
+        await sendNotice(
+          account,
+          { ...getTask(id), client_id: `wechat-muse:${id}` },
+          "服务暂时不可用，请稍后重试。",
+        );
+      } catch {
+        /* 通知失败不影响终态 */
+      }
+      scheduleArchiveAfterIdle(`task ${id} unarchive failed`);
+      return;
+    }
+  }
   const taskController = new AbortController();
   const totalTimeoutId = setTimeout(() => {
     taskController.abort();
@@ -1880,6 +2141,9 @@ async function runTask(id, account) {
     }
   } finally {
     clearTimeout(totalTimeoutId);
+    // typeof 守卫：测试以 vm 切片方式加载 runTask 时自动归档函数不在其作用域内
+    if (typeof scheduleArchiveAfterIdle === "function")
+      scheduleArchiveAfterIdle(`task ${id} done`);
   }
 }
 
@@ -2018,8 +2282,7 @@ async function runTaskInner(id, account, taskSignal) {
   // --wait 8/25 均正常送达。此处用 --wait 30 保活连接确保注册，
   // CLI 若提前拿到回复会直接返回，否则 30s 后由桥接自轮询继续等。
   try {
-    const out = await execFileAsync(
-      config.muse_cli_path,
+    const out = await runMuseCli(
       [
         "send",
         "--thread",
@@ -2859,6 +3122,9 @@ async function main() {
     seedDedup(account);
     await recoverOnStartup(account);
     await warmupMuse();
+    // 自动归档：同步平台状态 + 巡检兜底（config.auto_archive 控制，默认关）
+    // typeof 守卫：测试以 vm 切片方式加载 main 时该函数不在其作用域内
+    if (typeof initAutoArchive === "function") await initAutoArchive();
     startReminderScheduler(account); // 修复2：启动后台调度
     try {
       await mainLoop(account);

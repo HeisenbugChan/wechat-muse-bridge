@@ -1,7 +1,32 @@
 # muse-cli 补丁：gateway.py（自动保存轮换的 hatch_sess）
 
 本目录的 `gateway.py` 是 muse-cli 包内 `muse_cli/gateway.py` 的
-修改版（2026-11-20 上线），与已部署文件内容一致。
+修改版（2026-11-30 上线的 v2.3），与已部署文件内容一致。
+两版部署（`deployments/direct/` 与 `deployments/vm-tunnel/`）
+共用同一份 v2.3。
+
+## v2.3 改了什么（相对 11-20 版）
+
+- 白名单多了 `hatch_native_auth_device`：`api/auth/check` 回包里
+  轮换出的这个字段也会随 `hatch_sess` 一起写回 `cookies.txt`
+  （`datr` 仍只记日志、不写回）。这是 11-30 18:06 打上的唯一
+  新变量，也是 12 月 cookie 活过 7 天那次实测里唯一变过的东西。
+- 轮换可观测（2.1/2.2）：`rotation.log` 只在回包带白名单字段、
+  首次出现非白名单字段、或响应头解析出错时记一行 JSON；
+  `rotation-state.json` 记录 `saved` 次数等状态，最多每分钟
+  刷新一次。日志里只记字段名、指纹前 12 位、`Max-Age` /
+  `Expires`，绝不记 cookie 值。
+- 其余仍是 11-20 的做法：文件锁 + 临时文件 + 原子替换，
+  只换白名单字段的值，保存失败不影响本次调用。
+
+## 实测（截至 2026-12-10，别当成保证）
+
+- 人工导入基准 2026-11-30 16:41 CST；12-07 18:30 跨过 7 天窗口、
+  12-08 09:30 活到第 8 天、12-10 检查活到第 10 天，三桥 active，
+  12 月 8 日以来无新 401。
+- 轮换不等于续命：回包 `Max-Age=2592000` 不能当到期日依据；
+  30 天那份到期会不会再轮换仍未验证。预警锚点必须是人工导入
+  时间，绝不能用 `rotation-state.json` 的 `last_saved_ts`。
 
 ## 改了什么
 
@@ -34,8 +59,9 @@ cp muse-cli/gateway.py \
 python3 -m py_compile <venv>/lib/python3.12/site-packages/muse_cli/gateway.py
 ```
 
-然后跑 `muse-cli status`（经 `bridge/muse-cli-via-vps.sh`）验证，
-再重启两个桥服务看预热日志。
+然后跑 `muse-cli status` 验证，再重启桥服务看预热日志。
+直连版直接跑 venv 的 `muse-cli`；VM 版经
+`deployments/vm-tunnel/muse-cli-via-vps.sh`（走隧道）。
 
 ## 实测（2026-11-20）
 

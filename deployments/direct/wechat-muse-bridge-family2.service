@@ -1,0 +1,22 @@
+[Unit]
+Description=WeChat <-> Muse bridge (iLink long-poll + muse-cli) - family2 profile
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=YOUR_SERVICE_USER
+Group=YOUR_SERVICE_USER
+WorkingDirectory=/home/YOUR_SERVICE_USER/wechat-muse-bridge/bridge/profiles/family2
+ExecStart=/usr/bin/node /home/YOUR_SERVICE_USER/wechat-muse-bridge/bridge/profiles/family2/bridge.js
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+Environment=HOME=/home/YOUR_SERVICE_USER
+MemoryMax=250M
+CPUQuota=40%
+
+[Install]
+WantedBy=multi-user.target

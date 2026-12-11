@@ -15,6 +15,8 @@ import time
 import urllib.parse
 import uuid
 import queue as queue_mod
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 from curl_cffi import requests as rq
 from curl_cffi.requests import WebSocket
@@ -94,48 +96,184 @@ def _cookies_file_path():
     return os.path.expanduser("~/.config/muse-cli/cookies.txt")
 
 
-def _persist_rotated_cookie(response, current_cookies):
-    """Save a rotated hatch_sess from a response, if one is present.
+# Rotation observability (2.1). rotation.log gets one JSON line only when a
+# response (a) carries a whitelisted field, (b) carries a first-seen
+# non-whitelisted field, or (c) has a headers error / unparsable header.
+# Routine repeats of known non-whitelisted fields (e.g. hatch_vml from
+# api/session and api/hatch/token) only refresh rotation-state.json, at
+# most once a minute, so polling cannot flush the event log.
+_ROTATION_LOG_MAX_LINES = 2000
+_ROTATION_STATE_MIN_INTERVAL_S = 60
+_COOKIE_WHITELIST = {"hatch_sess", "hatch_native_auth_device"}  # 2.3: device added; datr stays log-only
 
-    Only the api/auth/check endpoint has been observed (2026-11-20) to
-    return hatch_sess: two headers, first Max-Age=0 (clear the old one),
-    second Max-Age=2592000 (30 days) with a new value. The other two
-    endpoints return only hatch_vml / hatch_gw, so this is a no-op there.
-    Takes the LAST hatch_sess header with Max-Age > 0. Never logs a
-    cookie value. Persist failures never raise: the caller still has a
-    working access token for this session, it just will not extend.
+
+def _utcnow():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _rotation_caller():
+    return os.environ.get("MUSE_CLI_CALLER", "cli")
+
+
+def _cookie_fingerprint(value):
+    import hashlib
+    return hashlib.sha256(str(value).encode("utf-8", "ignore")).hexdigest()[:12]
+
+
+def _rotation_paths():
+    base = os.path.dirname(_cookies_file_path())
+    return (os.path.join(base, "rotation.log"),
+            os.path.join(base, "rotation-state.json"))
+
+
+def _parse_set_cookie_header(header):
+    """Describe one Set-Cookie header for the event log. Never returns a value.
+
+    Only the attribute section (after the first ';') is scanned, so the
+    cookie value itself is never regexed and can never leak into a field.
+    """
+    if not header or "=" not in header:
+        return {"name": "unparsable", "max_age": None, "expires": None}
+    name = header.split("=", 1)[0].strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", name or ""):
+        return {"name": "unparsable", "max_age": None, "expires": None}
+    attrs = header.split(";", 1)[1] if ";" in header else ""
+    ma = re.search(r"(?:^|;)\s*Max-Age\s*=\s*(-?\d+)", attrs, re.I)
+    exp = re.search(r"(?:^|;)\s*Expires\s*=\s*([^;]+)", attrs, re.I)
+    return {"name": name,
+            "max_age": int(ma.group(1)) if ma else None,
+            "expires": exp.group(1).strip() if exp else None}
+
+
+def _parse_expires_to_ts(expires):
+    """Parse an Expires date to an epoch timestamp (UTC); None if unparseable."""
+    try:
+        dt = parsedate_to_datetime(expires)
+    except Exception:  # noqa: BLE001 - malformed date must never break auth
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _acquire_cookies_lock(lock_fh, timeout_s):
+    deadline = time.time() + timeout_s
+    while True:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.05)
+
+
+def _read_rotation_state_locked():
+    _, state_path = _rotation_paths()
+    try:
+        if os.path.exists(state_path):
+            with open(state_path) as fh:
+                state = json.load(fh)
+            if isinstance(state, dict):
+                return state
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _append_rotation_event_locked(event):
+    """Append one JSON line to rotation.log; caller must hold the lock."""
+    log_path, _ = _rotation_paths()
+    tmp = None
+    try:
+        lines = []
+        if os.path.exists(log_path):
+            with open(log_path) as fh:
+                lines = fh.read().splitlines()
+        lines.append(json.dumps(event, ensure_ascii=False))
+        lines = lines[-_ROTATION_LOG_MAX_LINES:]
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(log_path) or ".",
+                                   prefix=".rotation-", suffix=".tmp")
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, log_path)
+        tmp = None
+    except Exception:  # noqa: BLE001 - observability must never break auth
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _update_rotation_state_locked(fields, inc, force=False):
+    """Refresh rotation-state.json; caller must hold the lock."""
+    _, state_path = _rotation_paths()
+    now = time.time()
+    try:
+        state = _read_rotation_state_locked()
+        if not force and state.get("last_check_ts") and \
+                now - float(state["last_check_ts"]) < _ROTATION_STATE_MIN_INTERVAL_S:
+            return
+        state.update(fields)
+        for k, v in inc.items():
+            state[k] = int(state.get(k, 0)) + v
+        state["last_check_ts"] = now
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(state_path) or ".",
+                                       prefix=".rotation-state-", suffix=".tmp")
+            with os.fdopen(fd, "w") as fh:
+                json.dump(state, fh, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, state_path)
+            tmp = None
+        except Exception:  # noqa: BLE001
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _persist_rotated_cookie(response, current_cookies, endpoint="unknown"):
+    """Save a rotated whitelisted cookie from a response, if one is present.
+
+    Only api/auth/check has been observed (2026-11-20) to return a rotated
+    hatch_sess: two headers, first Max-Age=0 (clear the old one), second
+    Max-Age=2592000 (30 days) with a new value. The other endpoints return
+    only hatch_vml / hatch_gw, so this is a no-op there. (2.3) Whitelist is
+    {hatch_sess, hatch_native_auth_device}; one response may rotate several
+    whitelisted fields and they are written back in a single atomic write.
+    Selection is Max-Age-first per RFC 6265 (Max-Age <= 0 is a delete, never
+    rescued by Expires); Expires-only headers count only when the date is
+    in the future. (2.2) Before writing, every field is CAS-checked against
+    the value this process started with: any field whose on-disk value has
+    moved is a conflict and the whole batch is abandoned, so a half-new /
+    half-old combination can never be written. Never logs a cookie value:
+    the event log carries only header names, Max-Age/Expires, and a 12-char
+    sha256 fingerprint per value (None when the field did not exist before).
+
+    Observability (2026-11-30, 2.1): a JSON line goes to rotation.log
+    (mode 600, last 2000 lines) only when the response carries a whitelisted
+    field, a first-seen non-whitelisted field, or a headers error /
+    unparsable header. Responses without Set-Cookie, and repeats of known
+    non-whitelisted fields, only refresh rotation-state.json, at most once
+    a minute, so routine polling cannot flush the event log.
+    Persist failures never raise: the caller still has a working access
+    token for this session, it just will not extend.
     Returns True only when the file was actually changed.
     """
     try:
         headers = response.headers
         raw = headers.get_list("set-cookie") if hasattr(headers, "get_list") else []
     except Exception:  # noqa: BLE001
-        return False
-    current = {}
-    for part in str(current_cookies or "").split(";"):
-        if "=" in part:
-            k, v = part.strip().split("=", 1)
-            current[k.strip()] = v
-    new_value = None
-    new_max_age = None
-    for header in raw:
-        if not header:
-            continue
-        name = header.split("=", 1)[0].strip()
-        if name != "hatch_sess":
-            continue
-        ma = re.search(r"Max-Age=(\d+)", header, re.I)
-        if not ma:
-            continue
-        max_age = int(ma.group(1))
-        if max_age <= 0:
-            continue
-        value = header.split("=", 1)[1].split(";", 1)[0].strip()
-        if not value:
-            continue
-        new_value, new_max_age = value, max_age
-    if new_value is None or new_value == current.get("hatch_sess"):
-        return False
+        raw = None
     path = _cookies_file_path()
     lock_path = path + ".lock"
     try:
@@ -143,65 +281,189 @@ def _persist_rotated_cookie(response, current_cookies):
     except Exception:  # noqa: BLE001
         return False
     try:
-        deadline = time.time() + 10
-        while True:
-            try:
-                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.time() > deadline:
-                    return False
-                time.sleep(0.05)
+        if raw is None:
+            if _acquire_cookies_lock(lock_fh, 10):
+                try:
+                    _append_rotation_event_locked({
+                        "ts": _utcnow(), "caller": _rotation_caller(),
+                        "endpoint": endpoint, "cookies": [],
+                        "outcome": "headers-error"})
+                    _update_rotation_state_locked(
+                        {"endpoint": endpoint,
+                         "last_event_outcome": "headers-error"},
+                        {"set_cookie_events": 1}, force=True)
+                finally:
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            return False
+        entries = [_parse_set_cookie_header(h) for h in raw if h]
+        if not entries:
+            if _acquire_cookies_lock(lock_fh, 0):
+                try:
+                    _update_rotation_state_locked(
+                        {"endpoint": endpoint},
+                        {"total_checks": 1, "no_cookie_checks": 1})
+                finally:
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            return False
+        if not _acquire_cookies_lock(lock_fh, 10):
+            return False
         try:
-            with open(path) as fh:
-                raw_text = fh.read().strip()
-            if raw_text.startswith("{"):
-                return False  # JSON cookie file: do not rewrite it
-            parts = [p.strip() for p in raw_text.split(";") if "=" in p]
-            disk = {}
-            for p in parts:
-                k, v = p.split("=", 1)
-                disk[k.strip()] = v
-            if disk.get("hatch_sess") == new_value:
-                return False
-            disk["hatch_sess"] = new_value
-            ordered = []
-            seen = set()
-            for p in parts:
-                k = p.split("=", 1)[0].strip()
-                ordered.append(f"{k}={disk[k]}")
-                seen.add(k)
-            for k, v in disk.items():
-                if k not in seen:
-                    ordered.append(f"{k}={v}")
-            new_text = "; ".join(ordered)
-            directory = os.path.dirname(path) or "."
-            fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".cookies-", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w") as fh:
-                    fh.write(new_text)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.chmod(tmp_path, 0o600)
-                os.replace(tmp_path, path)
-                try:
-                    dir_fd = os.open(directory, os.O_RDONLY)
-                    try:
-                        os.fsync(dir_fd)
-                    finally:
-                        os.close(dir_fd)
-                except Exception:  # noqa: BLE001
-                    pass
-            except Exception:  # noqa: BLE001
-                try:
-                    os.unlink(tmp_path)
-                except Exception:  # noqa: BLE001
-                    pass
-                raise
-            import sys as _sys
-            print(f"muse-cli: rotated hatch_sess saved (max-age={new_max_age})",
-                  file=_sys.stderr)
-            return True
+            state = _read_rotation_state_locked()
+            seen_others = state.get("seen_other_cookies") or {}
+            if not isinstance(seen_others, dict):
+                seen_others = {}
+            whitelist_present = any(
+                e["name"] in _COOKIE_WHITELIST for e in entries)
+            has_unparsable = any(e["name"] == "unparsable" for e in entries)
+            new_other_names = {e["name"] for e in entries
+                               if e["name"] not in _COOKIE_WHITELIST
+                               and e["name"] != "unparsable"
+                               and e["name"] not in seen_others}
+            log_event = (whitelist_present or has_unparsable
+                         or bool(new_other_names))
+            for e in entries:
+                if (e["name"] not in _COOKIE_WHITELIST
+                        and e["name"] != "unparsable"):
+                    seen_others[e["name"]] = {
+                        "last_ts": time.time(),
+                        "max_age": e["max_age"],
+                        "expires": e["expires"]}
+            current = {}
+            for part in str(current_cookies or "").split(";"):
+                if "=" in part:
+                    k, v = part.strip().split("=", 1)
+                    current[k.strip()] = v
+            # --- selection (2.3): multi-field, attrs-first parse, RFC 6265 ---
+            updates = {}
+            for header in raw:
+                if not header:
+                    continue
+                entry = _parse_set_cookie_header(header)
+                name = entry["name"]
+                if name not in _COOKIE_WHITELIST:
+                    continue
+                if entry["max_age"] is not None:
+                    # Max-Age wins over Expires (RFC 6265); <= 0 means delete.
+                    if entry["max_age"] <= 0:
+                        continue
+                    max_age, expires = entry["max_age"], None
+                elif entry["expires"] is not None:
+                    # Expires-only: valid only if in the future.
+                    exp_ts = _parse_expires_to_ts(entry["expires"])
+                    if exp_ts is None or exp_ts <= time.time():
+                        continue
+                    max_age, expires = None, entry["expires"]
+                else:
+                    continue  # neither Max-Age nor Expires: not a rotation
+                value = header.split("=", 1)[1].split(";", 1)[0].strip()
+                if not value:
+                    continue
+                updates[name] = (value, max_age, expires)
+            event = {"ts": _utcnow(), "caller": _rotation_caller(),
+                     "endpoint": endpoint,
+                     "cookies": [{**e,
+                                  "whitelisted": e["name"] in _COOKIE_WHITELIST,
+                                  "first_seen": e["name"] in new_other_names}
+                                 for e in entries]}
+            saved = False
+            if not updates:
+                outcome = "no-applicable-rotation"
+            else:
+                with open(path) as fh:
+                    raw_text = fh.read().strip()
+                if raw_text.startswith("{"):
+                    outcome = "json-file-refused"
+                else:
+                    parts = [p.strip() for p in raw_text.split(";")
+                             if "=" in p]
+                    disk = {}
+                    for p in parts:
+                        k, v = p.split("=", 1)
+                        disk[k.strip()] = v
+                    # --- whole-batch atomic CAS (2.2) ---
+                    status = {}
+                    for field, (new_val, _ma, _exp) in updates.items():
+                        if disk.get(field) == new_val:
+                            status[field] = "same"
+                        elif disk.get(field) != current.get(field):
+                            status[field] = "conflict"
+                        else:
+                            status[field] = "write"
+                    event["fields"] = {
+                        f: {"old_fp": _cookie_fingerprint(current[f]) if current.get(f) else None,
+                            "disk_fp": _cookie_fingerprint(disk[f]) if disk.get(f) else None,
+                            "new_fp": _cookie_fingerprint(updates[f][0]),
+                            "status": status[f]} for f in updates}
+                    if any(s == "conflict" for s in status.values()):
+                        outcome = "cas-conflict"
+                    elif all(s == "same" for s in status.values()):
+                        outcome = "same-value"
+                    else:
+                        for field, (new_val, _ma, _exp) in updates.items():
+                            if status[field] == "write":
+                                disk[field] = new_val
+                        ordered = []
+                        seen = set()
+                        for p in parts:
+                            k = p.split("=", 1)[0].strip()
+                            ordered.append(f"{k}={disk[k]}")
+                            seen.add(k)
+                        for k, v in disk.items():
+                            if k not in seen:
+                                ordered.append(f"{k}={v}")
+                        new_text = "; ".join(ordered)
+                        directory = os.path.dirname(path) or "."
+                        fd, tmp_path = tempfile.mkstemp(
+                            dir=directory, prefix=".cookies-", suffix=".tmp")
+                        try:
+                            with os.fdopen(fd, "w") as fh:
+                                fh.write(new_text)
+                                fh.flush()
+                                os.fsync(fh.fileno())
+                            os.chmod(tmp_path, 0o600)
+                            os.replace(tmp_path, path)
+                            try:
+                                dir_fd = os.open(directory, os.O_RDONLY)
+                                try:
+                                    os.fsync(dir_fd)
+                                finally:
+                                    os.close(dir_fd)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        except Exception:  # noqa: BLE001
+                            try:
+                                os.unlink(tmp_path)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            raise
+                        updated = [f for f in updates if status[f] == "write"]
+                        import sys as _sys
+                        desc = ", ".join(
+                            f"{f} (max-age={updates[f][1]})"
+                            if updates[f][1] is not None
+                            else f"{f} (expires)" for f in updated)
+                        print(f"muse-cli: rotated {desc} saved",
+                              file=_sys.stderr)
+                        outcome = "saved"
+                        saved = True
+            event["outcome"] = outcome
+            if log_event:
+                _append_rotation_event_locked(event)
+                _update_rotation_state_locked(
+                    {"endpoint": endpoint,
+                     "last_event_outcome": outcome,
+                     "last_set_cookie_ts": time.time(),
+                     "seen_other_cookies": seen_others,
+                     **({"last_saved_ts": time.time()} if saved else {})},
+                    {"set_cookie_events": 1,
+                     "saved": 1 if saved else 0},
+                    force=True)
+            else:
+                _update_rotation_state_locked(
+                    {"endpoint": endpoint,
+                     "seen_other_cookies": seen_others},
+                    {"total_checks": 1, "known_other_checks": 1})
+            return saved
         finally:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
     except Exception:  # noqa: BLE001
@@ -215,7 +477,7 @@ def fetch_access_token(cookies):
                 data=b"", impersonate="chrome", timeout=20)
     if r.status_code != 200:
         raise AuthError(f"auth/check -> {r.status_code} {r.text[:120]} (cookies expired? re-export)")
-    _persist_rotated_cookie(r, cookies)
+    _persist_rotated_cookie(r, cookies, endpoint="api/auth/check")
     return r.json()["access_token"]
 
 
@@ -228,7 +490,7 @@ def fetch_hatch_token(cookies, access_token, vm_id):
     )
     if r.status_code != 200:
         raise AuthError(f"hatch/token -> {r.status_code} {r.text[:160]}")
-    _persist_rotated_cookie(r, cookies)
+    _persist_rotated_cookie(r, cookies, endpoint="api/hatch/token")
     return r.json()["token"]
 
 
@@ -268,7 +530,7 @@ def fetch_session_info(cookies):
                impersonate="chrome", timeout=20)
     if r.status_code != 200:
         raise AuthError(f"api/session -> {r.status_code} (cookies expired? re-export)")
-    _persist_rotated_cookie(r, cookies)
+    _persist_rotated_cookie(r, cookies, endpoint="api/session")
     try:
         info = r.json()
     except ValueError:
