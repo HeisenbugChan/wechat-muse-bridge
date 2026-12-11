@@ -5,7 +5,10 @@ config.json
 *.db-wal
 cookies.txt
 cookies.txt.lock
+auth-cache.json
 .env
+*.env
+!*.env.example
 
 # 微信登录态
 state/

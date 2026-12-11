@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.2.0 — 2026-12-11
+
+直连版只读告警补强、解归档容错、降冷启开销（方案 A）与回复体感优化。
+
+- **直连版只读巡检 + Telegram 告警**：新增 `deployments/direct/direct-monitor.sh` 与 `direct-monitor.env.example`（纯只读 `systemctl is-active`，绝不自动重启或改 unit；告警与恢复通知统一带 `[wechat-bridge]` 前缀并做本地去重，恢复后自动清状态发恢复通知）。
+- **`scripts/deploy.sh` 探活对齐**：`bridge.pid` 校验升级为与 `bridge.js` 一致的 `Tgid` + `cmdline` 三道关，防止线程号撞车误拒部署。
+- **解归档瞬时 502/503/504 重试与方案 A 降冷启**：`bridge.js` 仅针对解归档链路增加最多 2 次短退避重试（`1.5s → 3s`，401 立即失败不重试，归档函数保持交由 10 分钟兜底）；精简归档状态二次复核与同一活跃窗口重复查询；`muse-cli/gateway.py` 增加 `vm_id`（300s）/ `access_token`（180s）短 TTL 缓存（权限 `600`，遇 `401/404/502` 立即清缓存回源重试，且写回轮换 Cookie 后自动刷新缓存指纹，确保持续触发 `api/auth/check`）。
+- **`cliReply` 快路径与渐进轮询**：利用 `muse-cli send --wait 30` 已返回的 `reply` 对象（校验 `seq > baseline`、结束标记、剥离非空与文件自洽后）跳过冗余 `waitForReply` 冷启；常规轮询改为渐进间隔 `1.5s → 2s → 3s → 4s`。
+- **微信原生“正在输入…”与温和排版清洗**：接入内置 SDK 的 `WeixinConfigManager` + `sendTyping`（收消息即刻触发并续期、终态取消），`ProgressNotifier` 首条文字气泡在输入态生效时推迟至 25s；`cleanReplyForWechat` 仅在非 `markdown` 偏好下将 `[文字](https://...)` 转为 `文字 (https://...)` 并剥离 `#` / `**` / `~~`（保护代码块、完整 URL，严禁清洗单 `_` 与单 `*`）。
+- **测试与 CI**：新增 `tests/v120-optimizations.test.mjs` 与 `tests/test_gateway_cache.py` 并纳入 GitHub Actions CI。
+
 ## 1.1.0 — 2026-12-11
 
 架构整理、彻底脱敏、双部署路线并行确立与工程化防线升级。

@@ -40,6 +40,7 @@ process.env.OPENCLAW_STATE_DIR = path.join(BRIDGE_DIR, "state", "weixin");
 
 const sdkApi = await import("./dist/api/api.js");
 const sdkTypes = await import("./dist/api/types.js");
+const sdkConfigCache = await import("./dist/api/config-cache.js");
 const sdkSyncBuf = await import("./dist/storage/sync-buf.js");
 const sdkSessionGuard = await import("./dist/api/session-guard.js");
 const sdkAccounts = await import("./dist/auth/accounts.js");
@@ -49,8 +50,9 @@ const sdkMediaUpload = await import("./dist/cdn/upload.js");
 const sdkMediaSend = await import("./dist/messaging/send.js");
 const silkWasm = await import("silk-wasm");
 
-const { getUpdates, sendMessage } = sdkApi;
-const { MessageItemType, MessageType, MessageState } = sdkTypes;
+const { getUpdates, sendMessage, sendTyping } = sdkApi;
+const { MessageItemType, MessageType, MessageState, TypingStatus } = sdkTypes;
+const { WeixinConfigManager } = sdkConfigCache;
 const {
   SESSION_EXPIRED_ERRCODE,
   pauseSession,
@@ -99,6 +101,9 @@ function loadConfig() {
     muse_timeout_ms: 180000,
     auto_archive: false, // 自动归档总开关（2026-10-20 派工单）：默认关，profile config 显式开启
     muse_poll_interval_ms: 4000,
+    cli_reply_fastpath: true,
+    typing_indicator: true,
+    progress_first_delay_ms: 25000,
     history_limit: 50,
     history_call_timeout_ms: 15000, // 单次 history 调用超时 15 秒，可取消
     ...cfg,
@@ -745,9 +750,9 @@ class ProgressNotifier {
     this.stageCount = 0;
     this.lastSentAt = 0;
   }
-  start() {
+  start(firstDelayMs = 10000) {
     // 修复9：去掉"马上就好"无依据承诺，改用中性表述
-    this.timers.push(setTimeout(() => this.notify('已收到，正在处理中，请稍候。'), 10000));
+    this.timers.push(setTimeout(() => this.notify('已收到，正在处理中，请稍候。'), firstDelayMs));
     this.timers.push(setTimeout(() => this.notify('仍在处理中，感谢耐心等待。'), 90000));
     this.timers.push(setTimeout(() => this.notify('处理时间较长，仍在继续，请稍等。'), 240000));
   }
@@ -1632,10 +1637,22 @@ async function warmupMuse() {
 // ---------------------------------------------------------------------------
 const ARCHIVE_IDLE_DELAY_MS = 60000; // 终态后延迟归档（窗口合并）
 const ARCHIVE_WATCHDOG_IDLE_MS = 10 * 60000; // 巡检兜底的最短未归档时长
+const UNARCHIVE_RETRY_DELAYS_MS = [1500, 3000]; // 仅解归档瞬时 502/503/504 短退避重试
 let sessionArchivedAssumed = null; // null=未知，true/false=已确认的实际状态
 let sessionUnarchivedSince = null; // 最近一次确认进入未归档状态的时间
 let archiveOpChain = Promise.resolve(); // 串行化全部归档/解归档操作，防并发竞态
 let pendingArchiveTimer = null;
+
+function isTransientGatewayError(err) {
+  const msg = String(err?.stderr || err?.message || err || "");
+  if (/\b401\b|AuthError|cookies expired|unauthorized/i.test(msg)) return false;
+  return /\b(?:502|503|504)\b|Bad Gateway|Service Unavailable|Gateway Timeout|ECONNRESET|ETIMEDOUT|socket hang up/i.test(msg);
+}
+
+function isAuthGatewayError(err) {
+  const msg = String(err?.stderr || err?.message || err || "");
+  return /\b401\b|AuthError|cookies expired|unauthorized/i.test(msg);
+}
 
 function queueArchiveOp(fn) {
   const run = archiveOpChain.then(fn, fn);
@@ -1656,14 +1673,18 @@ async function cliSessionGetArchived() {
 
 async function cliSessionSetArchived(target) {
   const verb = target ? "session-archive" : "session-unarchive";
-  await runMuseCli([verb, config.weixin_session_id], {
+  const out = await runMuseCli([verb, config.weixin_session_id], {
     timeout: 30000,
     maxBuffer: 1024 * 1024,
   });
-  // 以平台实际状态复核为准，不只信命令返回
-  const now = await cliSessionGetArchived();
-  if (now !== target)
-    throw new Error(`${verb} 后状态未变更（archived=${now}）`);
+  // 方案 A：去掉成功后再次冷启 cliSessionGetArchived() 的冗余查询，仅核验返回体未报错
+  const raw = String(out?.stdout ?? "").trim();
+  if (raw.startsWith("{")) {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.ok === false) {
+      throw new Error(`${verb} 返回失败: ${parsed.error || "ok=false"}`);
+    }
+  }
 }
 
 function countOpenTasks() {
@@ -1679,18 +1700,29 @@ async function ensureSessionUnarchived(taskId) {
   if (!config.auto_archive) return true;
   cancelPendingArchive();
   return queueArchiveOp(async () => {
-    try {
-      // 每窗口实查一次平台状态，外部（用户/主窗口）改动也能自愈
-      let archived = null;
-      try {
-        archived = await cliSessionGetArchived();
-      } catch {
-        archived = null; // 查询失败不直接判死，按未知继续尝试解归档
-      }
-      if (archived === false) {
-        sessionArchivedAssumed = false;
-        if (!sessionUnarchivedSince) sessionUnarchivedSince = Date.now();
-        return true;
+    // 方案 A：同一活跃窗口内已确认解归档则直接放行，免去重复冷启查询
+    if (
+      sessionArchivedAssumed === false &&
+      sessionUnarchivedSince &&
+      Date.now() - sessionUnarchivedSince < ARCHIVE_IDLE_DELAY_MS
+    ) {
+      return true;
+    }
+
+    const attemptOnce = async () => {
+      if (sessionArchivedAssumed !== true) {
+        let archived = null;
+        try {
+          archived = await cliSessionGetArchived();
+        } catch (ge) {
+          if (isAuthGatewayError(ge) || isTransientGatewayError(ge)) throw ge;
+          archived = null; // 缺字段等非网关错按未知继续尝试解归档
+        }
+        if (archived === false) {
+          sessionArchivedAssumed = false;
+          if (!sessionUnarchivedSince) sessionUnarchivedSince = Date.now();
+          return true;
+        }
       }
       await cliSessionSetArchived(false);
       sessionArchivedAssumed = false;
@@ -1700,6 +1732,27 @@ async function ensureSessionUnarchived(taskId) {
         `自动归档: session-unarchive 成功 session=${config.weixin_session_id} task=${taskId ?? "-"}`,
       );
       return true;
+    };
+
+    try {
+      const maxAttempts = 1 + UNARCHIVE_RETRY_DELAYS_MS.length;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          return await attemptOnce();
+        } catch (e) {
+          if (attempt < maxAttempts && isTransientGatewayError(e)) {
+            const delayMs = UNARCHIVE_RETRY_DELAYS_MS[attempt - 1];
+            log(
+              "WARN",
+              `自动归档: 解归档遇瞬时错误(${attempt}/${maxAttempts})，${delayMs}ms 后重试: ${redact(e.message)}`,
+            );
+            await sleep(delayMs);
+            continue;
+          }
+          throw e;
+        }
+      }
+      return false;
     } catch (e) {
       log(
         "ERROR",
@@ -1816,6 +1869,14 @@ async function waitForReply(id, baseline, taskSignal) {
   let deadline = Date.now() + config.muse_timeout_ms;
   let maxSeqSeen = baseline;
   let failStreak = 0;
+  let pollAttempt = 0;
+  const pollSteps = [1500, 2000, 3000, 4000];
+  const nextPollMs = () => {
+    const cap = config.muse_poll_interval_ms ?? 4000;
+    const step = pollSteps[Math.min(pollAttempt, pollSteps.length - 1)];
+    pollAttempt++;
+    return Math.min(step, cap);
+  };
   // AbortController 用于取消卡住的 history 子进程，确保超时能终止本地等待
   // 同时监听任务级 signal，实现总超时联动取消
   const controller = new AbortController();
@@ -1859,7 +1920,7 @@ async function waitForReply(id, baseline, taskSignal) {
           `任务 ${id} history 查询失败(${failStreak}): ${redact(e.message)}`,
         );
         if (failStreak >= 5) return { ok: false, unknown: true }; // D11: 查不到≠没回复
-        await sleep(config.muse_poll_interval_ms);
+        await sleep(nextPollMs());
         continue;
       }
       // 唯一认领依据：本任务的有效结束标记（三重约束：--thread 会话 + seq>baseline + 任务 ID）
@@ -1878,7 +1939,7 @@ async function waitForReply(id, baseline, taskSignal) {
       if (Date.now() >= deadline) {
         return { ok: false, timeout: true, maxSeq: maxSeqSeen };
       }
-      await sleep(config.muse_poll_interval_ms);
+      await sleep(nextPollMs());
     }
   } finally {
     clearTimeout(timeoutId);
@@ -1970,7 +2031,7 @@ async function sendOnce(account, to, text, contextToken, clientId, id) {
  * - 移除任务协议标记（如"任务<id>回复完毕。"）
  * - 保留普通网址、用户正文
  */
-function cleanReplyForWechat(text, taskId, knownFilePaths = []) {
+function cleanReplyForWechat(text, taskId, knownFilePaths = [], outputFormat = null) {
   if (!text) return text;
   let cleaned = text.replace(/^\s*回「[^」\r\n]*」\s*[：:]\s*/, "");
   // 1. 移除"生成文件：<路径>"指令（附件已单独发送）
@@ -1982,7 +2043,36 @@ function cleanReplyForWechat(text, taskId, knownFilePaths = []) {
   // 3. 移除任务结束标记（已用于归属校验，不展示给用户）
   const marker = markerFor(taskId);
   cleaned = cleaned.replace(marker, "");
-  // 4. 清理多余空行和行尾空格
+  // 4. 温和清洗 Markdown（仅在非 markdown 偏好下执行）：
+  //    先保护代码块 -> 转换 [文字](https://...) -> 再保护裸 URL -> 仅剥离 # / ** / ~~
+  //    严禁清洗单下划线 _ 与单星号 *，避免误伤文件名、路径、代码变量与公式
+  if (outputFormat !== "markdown") {
+    const codeSlots = [];
+    const urlSlots = [];
+    cleaned = cleaned.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => {
+      const token = `\u0000BM_CODE_${codeSlots.length}\u0000`;
+      codeSlots.push(m);
+      return token;
+    });
+    cleaned = cleaned.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
+      label.trim() === url.trim() ? url : `${label} (${url})`,
+    );
+    cleaned = cleaned.replace(/https?:\/\/[^\s<>)"'\u3002\uff0c\uff1b\uff1a\u3001]+/g, (m) => {
+      const token = `\u0000BM_URL_${urlSlots.length}\u0000`;
+      urlSlots.push(m);
+      return token;
+    });
+    cleaned = cleaned.replace(/^[ \t]*#{1,6}[ \t]+(.+)$/gm, "$1");
+    cleaned = cleaned.replace(/\*\*([^\n*]+(?:\*(?!\*)[^\n*]*)*)\*\*/g, "$1");
+    cleaned = cleaned.replace(/~~([^\n~]+(?:~(?!~)[^\n~]*)*)~~/g, "$1");
+    for (let i = urlSlots.length - 1; i >= 0; i--) {
+      cleaned = cleaned.split(`\u0000BM_URL_${i}\u0000`).join(urlSlots[i]);
+    }
+    for (let i = codeSlots.length - 1; i >= 0; i--) {
+      cleaned = cleaned.split(`\u0000BM_CODE_${i}\u0000`).join(codeSlots[i]);
+    }
+  }
+  // 5. 清理多余空行和行尾空格
   cleaned = cleaned.replace(/[ \t]+$/gm, "");
   cleaned = cleaned.replace(/\n{3,}/g, "\n\n");
   const result = cleaned.trim();
@@ -2005,7 +2095,15 @@ async function sendReply(account, row, taskSignal, fileResults = []) {
   // 展示层清理：移除内部路径和协议标记（附件已单独发送，不丢失）
   // P2：传入已核实的附件路径，仅清理这些精确路径，不误删 URL
   const knownPaths = extractReturnedFilePath(row.reply_text ?? "", row.message_id);
-  let cleanedText = cleanReplyForWechat(row.reply_text ?? "", row.message_id, knownPaths);
+  let outputFormat = null;
+  if (typeof getUserPrefs === "function") {
+    try {
+      outputFormat = getUserPrefs(account?.accountId ?? "default", row.from_user_id)?.output_format ?? null;
+    } catch {
+      outputFormat = null;
+    }
+  }
+  let cleanedText = cleanReplyForWechat(row.reply_text ?? "", row.message_id, knownPaths, outputFormat);
   if (fileResults.some(r => r.status !== "ok")) {
     cleanedText = cleanedText.replace(/正在发给你|已经发给你|已发给你|已发送给你|已发送|已发出/g, "已生成");
   }
@@ -2281,6 +2379,7 @@ async function runTaskInner(id, account, taskSignal) {
   // 服务端丢弃未处理完的 stream，消息 4/4 丢失且 history 无记录；
   // --wait 8/25 均正常送达。此处用 --wait 30 保活连接确保注册，
   // CLI 若提前拿到回复会直接返回，否则 30s 后由桥接自轮询继续等。
+  let cliReply = null;
   try {
     const out = await runMuseCli(
       [
@@ -2295,7 +2394,6 @@ async function runTaskInner(id, account, taskSignal) {
       { timeout: 60000, maxBuffer: 10 * 1024 * 1024, signal: taskSignal },
     );
     let streamSid = null;
-    let cliReply = null;
     let cliNote = null;
     try {
       const parsed = JSON.parse(out.stdout);
@@ -2325,7 +2423,24 @@ async function runTaskInner(id, account, taskSignal) {
     return;
   }
 
-  const reply = await waitForReply(id, baseline, taskSignal);
+  let reply = null;
+  if (config.cli_reply_fastpath !== false && cliReply) {
+    const cliText = typeof cliReply === "string" ? cliReply : (typeof cliReply.text === "string" ? cliReply.text : "");
+    const cliSeq = typeof cliReply === "object" && cliReply !== null && typeof cliReply.seq === "number" ? cliReply.seq : null;
+    const marker = markerFor(id);
+    const markerIdx = cliText.lastIndexOf(marker);
+    if (cliText && (cliSeq === null || cliSeq > baseline) && markerIdx >= 0) {
+      const stripped = cliText.slice(0, markerIdx).trim();
+      const claimsFile = stripped.includes("生成文件：");
+      const validFiles = !claimsFile || extractReturnedFilePath(cliText, id).length > 0;
+      if (stripped && validFiles) {
+        reply = { ok: true, text: stripped, via: "cli-reply" };
+      }
+    }
+  }
+  if (!reply) {
+    reply = await waitForReply(id, baseline, taskSignal);
+  }
   const t3 = tMark("reply_found");
   // R1/D1: 总超时后后台任务必须停止，不能再发送或修改状态
   if (taskSignal.aborted) {
@@ -2794,13 +2909,17 @@ async function handleMessage(msg, account) {
       return;
     }
     const progress = new ProgressNotifier(account, from, contextToken, result.newId);
+    const typing = typeof startTypingSession === "function"
+      ? await startTypingSession(account, from, contextToken)
+      : { active: false, stop() {} };
     try {
       const reply = `正在重试上次失败的任务。`;
       const res = await sendTextDirect(account, from, contextToken, id, 'retry-created', reply);
       setStatus(id, res, { reply_text: reply });
-      progress.start();
+      progress.start(typing.active ? (config.progress_first_delay_ms ?? 25000) : 10000);
       await runTask(result.newId, account);
     } finally {
+      typing.stop();
       progress.stop();
       retryInProgress.delete(lastFailed.message_id);
     }
@@ -2836,9 +2955,12 @@ async function handleMessage(msg, account) {
     return;
   }
 
-  // ===== 长任务进度通知（修复9：try/finally 全覆盖） =====
+  // ===== 长任务进度通知（修复9）+ 微信原生 typing =====
   const progress = new ProgressNotifier(account, from, contextToken, id);
-  progress.start();
+  const typing = typeof startTypingSession === "function"
+    ? await startTypingSession(account, from, contextToken)
+    : { active: false, stop() {} };
+  progress.start(typing.active ? (config.progress_first_delay_ms ?? 25000) : 10000);
   try {
     // 有媒体：先下载，再执行任务（进度覆盖下载阶段）
     if (hasMedia) {
@@ -2886,6 +3008,7 @@ async function handleMessage(msg, account) {
     }
     await runTask(id, account);
   } finally {
+    typing.stop();
     progress.stop(); // 终态后不再发送通知
   }
 }
@@ -2998,7 +3121,56 @@ function stopReminderScheduler() {
   }
 }
 
+let typingConfigManager = null;
+
+async function startTypingSession(account, to, contextToken) {
+  if (config?.typing_indicator === false || !typingConfigManager || typeof sendTyping !== "function" || !TypingStatus) {
+    return { active: false, stop() {} };
+  }
+  let ticket = "";
+  try {
+    const cfg = await Promise.race([
+      typingConfigManager.getForUser(to, contextToken),
+      sleep(3000).then(() => ({ typingTicket: "" })),
+    ]);
+    ticket = cfg?.typingTicket ?? "";
+  } catch {
+    ticket = "";
+  }
+  if (!ticket) return { active: false, stop() {} };
+
+  let stopped = false;
+  const fire = (status) =>
+    sendTyping({
+      baseUrl: account.baseUrl,
+      token: account.token,
+      body: { ilink_user_id: to, typing_ticket: ticket, status },
+    }).catch(() => {});
+
+  void fire(TypingStatus.TYPING);
+  const timer = setInterval(() => {
+    if (!stopped) void fire(TypingStatus.TYPING);
+  }, 10000);
+  timer.unref?.();
+
+  return {
+    active: true,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      void fire(TypingStatus.CANCEL);
+    },
+  };
+}
+
 async function mainLoop(account) {
+  if (typeof WeixinConfigManager === "function") {
+    typingConfigManager = new WeixinConfigManager(
+      { baseUrl: account.baseUrl, token: account.token },
+      (msg) => log("INFO", msg),
+    );
+  }
   const syncBufPath = sdkSyncBuf.getSyncBufFilePath(account.accountId);
   let buf = sdkSyncBuf.loadGetUpdatesBuf(syncBufPath) ?? "";
   log("INFO", `启动长轮询，buf长度=${buf.length}`);

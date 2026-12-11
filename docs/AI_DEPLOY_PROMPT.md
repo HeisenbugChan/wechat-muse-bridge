@@ -18,8 +18,8 @@
   根据回答按 deployments/README.md 二选一；升级走第 6 节，不要按全新装走。
 
 A 路线：有自有 VPS 能跑桥（deployments/direct/）
-- 桥放 VPS 上，muse-cli 直连 muse.ai；不要隧道、不要包装脚本、不要看门狗。
-- 注意：这条路线没有看门狗也没有巡检，401 连败触发 systemd 熔断后会静默停机、无人通知，不要误以为有人盯着。
+- 桥放 VPS 上，muse-cli 直连 muse.ai；不要隧道、不要包装脚本、不要自动拉起看门狗。
+- 建议按 `deployments/direct/README.md` 配置只读巡检 `direct-monitor.sh` + Telegram 告警（不自动重启、只读查 `is-active`，401 熔断时 `[wechat-bridge]` 告警并去重）；若未配该只读巡检，401 连败触发 systemd 熔断后会静默停机。
 - unit 从 deployments/direct/ 取，YOUR_SERVICE_USER 换成实际用户名，MemoryMax、CPUQuota、Restart=on-failure 照模板来，不要改成 Restart=always。
 - 不装 faster-whisper（见第 3 节语音）。
 

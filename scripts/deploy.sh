@@ -13,11 +13,24 @@ if [[ "$PROFILE" != default ]]; then
   [[ ! -L "$BASE/profiles" && ! -L "$BASE/profiles/$PROFILE" ]] || { echo 'Redirected profile directory' >&2; exit 1; }
   TARGET="$BASE/profiles/$PROFILE"; UNIT="wechat-muse-bridge-$PROFILE.service"
 fi
+is_bridge_pid_alive() {
+  local pid="$1"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local proc_dir="${BRIDGE_PROC_ROOT:-/proc}/$pid"
+  if [[ -r "$proc_dir/status" && -r "$proc_dir/cmdline" ]]; then
+    local tgid
+    tgid="$(awk '/^Tgid:/{print $2; exit}' "$proc_dir/status" 2>/dev/null || true)"
+    [[ "$tgid" == "$pid" ]] || return 1
+    tr '\0' '\n' < "$proc_dir/cmdline" 2>/dev/null | grep -Fq "bridge.js" || return 1
+  fi
+  return 0
+}
 # Shared build/dependencies may be used by any profile. Refuse active consumers.
 for pidfile in "$BASE/bridge.pid" "$BASE"/profiles/*/bridge.pid "$ROOT/bridge/bridge.pid"; do
   [[ -f "$pidfile" ]] || continue
   consumer_pid="$(cat "$pidfile")"
-  if [[ "$consumer_pid" =~ ^[0-9]+$ ]] && kill -0 "$consumer_pid" 2>/dev/null; then
+  if is_bridge_pid_alive "$consumer_pid"; then
     echo 'Stop the consumer recorded in bridge.pid before deployment' >&2; exit 1
   fi
 done

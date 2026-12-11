@@ -5,6 +5,7 @@ in its client bundle). Talks to the user's personal VM gateway directly.
 No browser needed after the initial cookie export.
 """
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -105,6 +106,133 @@ def _cookies_file_path():
 _ROTATION_LOG_MAX_LINES = 2000
 _ROTATION_STATE_MIN_INTERVAL_S = 60
 _COOKIE_WHITELIST = {"hatch_sess", "hatch_native_auth_device"}  # 2.3: device added; datr stays log-only
+
+# Option A short-TTL auth cache (v1.2.0):
+# - Cuts repeated api/session + api/auth/check round-trips within one message window.
+# - Short TTL (180s for access_token) ensures routine calls keep hitting api/auth/check
+#   so hatch_sess / hatch_native_auth_device rotation persistence stays active.
+# - On any 401 / 404 / 502 / AuthError / GatewayError after cache use, cache is cleared
+#   immediately and Gateway retries once from origin.
+_AUTH_CACHE_VM_TTL_S = 300
+_AUTH_CACHE_TOKEN_TTL_S = 180
+
+
+def _auth_cache_enabled():
+    return os.environ.get("MUSE_CLI_AUTH_CACHE", "1") != "0"
+
+
+def _auth_cache_vm_ttl():
+    return max(0, int(os.environ.get("MUSE_CLI_VM_CACHE_TTL_S", str(_AUTH_CACHE_VM_TTL_S))))
+
+
+def _auth_cache_token_ttl():
+    return max(0, int(os.environ.get("MUSE_CLI_TOKEN_CACHE_TTL_S", str(_AUTH_CACHE_TOKEN_TTL_S))))
+
+
+def _auth_cache_path():
+    override = os.environ.get("MUSE_CLI_AUTH_CACHE_FILE")
+    if override:
+        return override
+    return os.path.join(os.path.dirname(_cookies_file_path()), "auth-cache.json")
+
+
+def _cookies_fingerprint(cookies):
+    return hashlib.sha256(str(cookies or "").encode("utf-8", "ignore")).hexdigest()
+
+
+def _read_auth_cache(cookies_fp):
+    if not _auth_cache_enabled():
+        return {}
+    path = _auth_cache_path()
+    lock_path = path + ".lock"
+    try:
+        if not os.path.exists(path):
+            return {}
+        with open(lock_path, "a+") as lock_fh:
+            if not _acquire_cookies_lock(lock_fh, 2):
+                return {}
+            try:
+                if not os.path.exists(path):
+                    return {}
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            finally:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        if not isinstance(data, dict) or data.get("cookies_sha256") != cookies_fp:
+            return {}
+        now = time.time()
+        out = {}
+        vm_id = data.get("vm_id")
+        vm_ts = data.get("vm_ts")
+        if isinstance(vm_id, str) and vm_id and isinstance(vm_ts, (int, float)):
+            if 0 <= now - float(vm_ts) < _auth_cache_vm_ttl():
+                out["vm_id"] = vm_id
+                out["vm_ts"] = float(vm_ts)
+        tok = data.get("access_token")
+        tok_ts = data.get("token_ts")
+        if isinstance(tok, str) and tok and isinstance(tok_ts, (int, float)):
+            if 0 <= now - float(tok_ts) < _auth_cache_token_ttl():
+                out["access_token"] = tok
+                out["token_ts"] = float(tok_ts)
+        return out
+    except Exception:  # noqa: BLE001 - cache read must never break auth
+        return {}
+
+
+def _write_auth_cache(cookies_fp, vm_id=None, vm_ts=None, access_token=None, token_ts=None):
+    if not _auth_cache_enabled():
+        return
+    path = _auth_cache_path()
+    lock_path = path + ".lock"
+    directory = os.path.dirname(path) or "."
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(lock_path, "a+") as lock_fh:
+            if not _acquire_cookies_lock(lock_fh, 2):
+                return
+            tmp_path = None
+            try:
+                payload = {
+                    "cookies_sha256": cookies_fp,
+                    "vm_id": vm_id,
+                    "vm_ts": vm_ts,
+                    "access_token": access_token,
+                    "token_ts": token_ts,
+                    "updated_at": time.time(),
+                }
+                fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".auth-cache-", suffix=".tmp")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False)
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, path)
+                tmp_path = None
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except Exception:  # noqa: BLE001
+                        pass
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001 - cache write must never break auth
+        pass
+
+
+def _clear_auth_cache():
+    path = _auth_cache_path()
+    lock_path = path + ".lock"
+    try:
+        if not os.path.exists(path):
+            return
+        with open(lock_path, "a+") as lock_fh:
+            if not _acquire_cookies_lock(lock_fh, 2):
+                return
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            finally:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _utcnow():
@@ -548,17 +676,122 @@ class Gateway:
     """One authenticated connection to the personal VM gateway."""
 
     def __init__(self, cookies, vm_id=None, access_token=None, hatch_token=None):
+        self.ws = None
+        self._used_auth_cache = False
+        try:
+            self._connect_with_options(
+                cookies, vm_id=vm_id, access_token=access_token,
+                hatch_token=hatch_token, use_cache=True)
+        except Exception as exc:
+            if not self._should_retry_uncached(exc):
+                raise
+            _clear_auth_cache()
+            self.close()
+            fresh_cookies = self._reload_disk_cookies_if_present(cookies)
+            self._connect_with_options(
+                fresh_cookies, vm_id=vm_id, access_token=access_token,
+                hatch_token=hatch_token, use_cache=False)
+
+    @staticmethod
+    def _disk_cookies_snapshot():
+        path = _cookies_file_path()
+        if not path or not os.path.exists(path):
+            return None, None
+        try:
+            raw_cookies = load_cookies(path)
+            if raw_cookies and raw_cookies.strip():
+                return raw_cookies, _cookies_fingerprint(raw_cookies)
+        except Exception:  # noqa: BLE001
+            pass
+        return None, None
+
+    @staticmethod
+    def _reload_disk_cookies_if_present(fallback_cookies):
+        disk_cookies, _ = Gateway._disk_cookies_snapshot()
+        return disk_cookies if disk_cookies else fallback_cookies
+
+    def _refresh_after_cookie_write(self, active_cookies, active_fp, disk_before_fp):
+        disk_cookies, disk_after_fp = self._disk_cookies_snapshot()
+        if disk_before_fp and disk_after_fp and disk_before_fp == active_fp and disk_after_fp != disk_before_fp:
+            return disk_cookies, disk_after_fp
+        return active_cookies, active_fp
+
+    def _should_retry_uncached(self, exc):
+        if not self._used_auth_cache:
+            return False
+        if isinstance(exc, (AuthError, GatewayError)):
+            return True
+        msg = str(exc)
+        return any(code in msg for code in ("401", "404", "502"))
+
+    def _connect_with_options(self, cookies, vm_id=None, access_token=None, hatch_token=None, use_cache=True):
+        self._used_auth_cache = False
+        active_cookies = cookies
+        active_fp = _cookies_fingerprint(active_cookies)
+        cached = _read_auth_cache(active_fp) if (use_cache and _auth_cache_enabled()) else {}
+
+        vm_ts = None
+        token_ts = None
+
         if vm_id is None:
-            vm_id = fetch_session_info(cookies)["vm_id"]
+            if "vm_id" in cached:
+                vm_id = cached["vm_id"]
+                vm_ts = cached["vm_ts"]
+                self._used_auth_cache = True
+            else:
+                _, disk_before_fp = self._disk_cookies_snapshot()
+                vm_id = fetch_session_info(active_cookies)["vm_id"]
+                vm_ts = time.time()
+                active_cookies, active_fp = self._refresh_after_cookie_write(
+                    active_cookies, active_fp, disk_before_fp)
+                # Refresh cache view if disk cookies rotated during fetch_session_info
+                if use_cache and _auth_cache_enabled():
+                    cached = _read_auth_cache(active_fp)
+        elif "vm_id" in cached and cached["vm_id"] == vm_id:
+            vm_ts = cached["vm_ts"]
+        else:
+            vm_ts = time.time()
+
         self.vm_id = vm_id
-        access_token = access_token or fetch_access_token(cookies)
-        hatch_token = hatch_token or fetch_hatch_token(cookies, access_token, vm_id)
+
+        if access_token is None:
+            if "access_token" in cached:
+                access_token = cached["access_token"]
+                token_ts = cached["token_ts"]
+                self._used_auth_cache = True
+            else:
+                _, disk_before_fp = self._disk_cookies_snapshot()
+                access_token = fetch_access_token(active_cookies)
+                token_ts = time.time()
+                active_cookies, active_fp = self._refresh_after_cookie_write(
+                    active_cookies, active_fp, disk_before_fp)
+        elif "access_token" in cached and cached["access_token"] == access_token:
+            token_ts = cached["token_ts"]
+        else:
+            token_ts = time.time()
+
+        if _auth_cache_enabled() and vm_id and access_token:
+            _write_auth_cache(
+                active_fp,
+                vm_id=vm_id,
+                vm_ts=vm_ts,
+                access_token=access_token,
+                token_ts=token_ts,
+            )
+
+        if hatch_token is None:
+            _, disk_before_fp = self._disk_cookies_snapshot()
+            hatch_token = fetch_hatch_token(active_cookies, access_token, vm_id)
+            active_cookies, active_fp = self._refresh_after_cookie_write(
+                active_cookies, active_fp, disk_before_fp)
+
         url = (f"wss://{GATEWAY_HOST}/v1/noise?vm_id={vm_id}"
                f"&auth_token={urllib.parse.quote(hatch_token, safe='')}")
-        self.ws = WebSocket()
+        ws = WebSocket()
         # verify=True is required: curl_cffi's WebSocket.connect defaults to
         # verify=None, which disables TLS certificate verification entirely.
-        self.ws.connect(url, impersonate="chrome", timeout=20, verify=True)
+        ws.connect(url, impersonate="chrome", timeout=20, verify=True)
+        self.ws = ws
         noise = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
         noise.set_as_initiator()
         noise.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
