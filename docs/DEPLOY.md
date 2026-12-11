@@ -25,7 +25,7 @@ config.json 和登录态；升级已有连接时先按 [UPGRADE.md](UPGRADE.md) 
 
 编辑运行目录的 config.json：muse_cli_path 填实际程序绝对路径；
 weixin_session_id 填 `muse-cli session-start` 创建的新对话编号，不能与其他
-profile 共用。muse-cli 使用当前服务用户的 Muse 登录信息；不要把 cookie 发到聊天或仓库。
+profile 共用。可选开启 `auto_rotate_session: true`（默认关闭，推荐用于家人 profile 在 `rotate_timezone` 凌晨空闲且累计真实轮次达 `rotate_turn_threshold` 时静默换会话延续记忆卡）。muse-cli 使用当前服务用户的 Muse 登录信息；不要把 cookie 发到聊天或仓库。
 
 首次扫码使用专用脚本：
 

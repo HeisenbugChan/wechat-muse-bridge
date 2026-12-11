@@ -27,7 +27,15 @@ const DB_PATH = path.join(BRIDGE_DIR, "tasks.db");
 const PID_PATH = path.join(BRIDGE_DIR, "bridge.pid");
 const LOG_DIR = path.join(BRIDGE_DIR, "logs");
 const LOG_PATH = path.join(LOG_DIR, "bridge.log");
+const STATE_DIR = path.join(BRIDGE_DIR, "state");
+const MEMORY_CARD_PATH = path.join(STATE_DIR, "memory-card.md");
 const PROFILE = BRIDGE_DIR.includes("/profiles/family") ? "family" : "main";
+function getProfileLabel() {
+  const normalized = BRIDGE_DIR.replace(/\\/g, "/");
+  const m = normalized.match(/\/profiles\/([^/]+)\/?$/);
+  const raw = m ? m[1] : "default";
+  return raw.replace(/[^a-zA-Z0-9_-]/g, "") || "default";
+}
 const OLD_BRIDGE_STATE = path.join(
   os.homedir(),
   "workspace",
@@ -104,6 +112,15 @@ function loadConfig() {
     cli_reply_fastpath: true,
     typing_indicator: true,
     progress_first_delay_ms: 60000,
+    auto_rotate_session: false, // 家人号夜间静默自动换会话开关（默认关，按 profile 开启）
+    rotate_turn_threshold: 150, // 触发自动换会话的累计真实 Muse 对话轮次阈值
+    rotate_window_start_hour: 3, // 凌晨窗口起始小时（含，按 rotate_timezone）
+    rotate_window_end_hour: 5, // 凌晨窗口结束小时（不含，按 rotate_timezone）
+    rotate_timezone: "Asia/Shanghai", // 避免宿主机 EST 时区偏差
+    rotate_idle_hours: 4, // 距离最近收发消息最短空闲小时数
+    rotate_check_interval_ms: 10 * 60 * 1000, // 自动换会话后台检查间隔（10 分钟）
+    rotate_reminder_guard_ms: 15 * 60 * 1000, // 未来 15 分钟内有待发提醒时不触发
+    rotate_extract_timeout_ms: 90000, // 记忆卡提炼/注入单步超时（90s）
     history_limit: 50,
     history_call_timeout_ms: 15000, // 单次 history 调用超时 15 秒，可取消
     ...cfg,
@@ -265,9 +282,61 @@ context_token TEXT NOT NULL,
 updated_at INTEGER NOT NULL,
 PRIMARY KEY (account_id, sender_id)
 );`);
+
+  // ===== 桥接运行元数据（如换会话时间戳与失败冷却日） =====
+  db.exec(`CREATE TABLE IF NOT EXISTS bridge_meta(
+key TEXT PRIMARY KEY,
+value TEXT NOT NULL,
+updated_at INTEGER NOT NULL
+);`);
 }
 const getTask = (id) =>
   db.prepare("SELECT * FROM tasks WHERE message_id =?").get(id);
+
+function getBridgeMeta(key) {
+  try {
+    const row = db.prepare("SELECT value FROM bridge_meta WHERE key = ?").get(key);
+    return row ? row.value : null;
+  } catch {
+    return null;
+  }
+}
+
+function setBridgeMeta(key, value) {
+  db.prepare(
+    `INSERT INTO bridge_meta(key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(key, String(value), Date.now());
+}
+
+function deleteBridgeMeta(key) {
+  db.prepare("DELETE FROM bridge_meta WHERE key = ?").run(key);
+}
+
+function countMuseTurnsSince(sinceMs = 0) {
+  const row = db.prepare(
+    `SELECT COUNT(*) AS c FROM tasks
+     WHERE status = 'sent'
+       AND (command_kind IS NULL OR command_kind = '')
+       AND COALESCE(created_at, 0) > ?`,
+  ).get(sinceMs);
+  return row?.c ?? 0;
+}
+
+function getLastTaskActivityMs() {
+  const row = db.prepare(
+    "SELECT MAX(COALESCE(updated_at, created_at, 0)) AS ts FROM tasks",
+  ).get();
+  return row?.ts ?? 0;
+}
+
+function hasUpcomingReminders(nowMs = Date.now(), guardMs = 15 * 60 * 1000) {
+  const row = db.prepare(
+    `SELECT COUNT(*) AS c FROM reminders
+     WHERE status IN ('pending', 'sending') AND remind_at <= ?`,
+  ).get(nowMs + guardMs);
+  return (row?.c ?? 0) > 0;
+}
 
 /* ===== 资料找回：文件索引（修复6：归属验证） ===== */
 
@@ -1569,12 +1638,12 @@ async function runMuseCliInner(args, opts) {
   return out;
 }
 
-async function getHistoryRaw(limit, abortSignal) {
+async function getHistoryRaw(limit, abortSignal, sessionId = config.weixin_session_id) {
   const out = await runMuseCli(
     [
       "history",
       "--thread",
-      config.weixin_session_id,
+      sessionId,
       "--limit",
       String(limit ?? config.history_limit),
       "--raw",
@@ -1588,12 +1657,12 @@ async function getHistoryRaw(limit, abortSignal) {
   const parsed = JSON.parse(out.stdout);
   return parsed.chat_events ?? [];
 }
-async function getMaxSeq(abortSignal) {
+async function getMaxSeq(abortSignal, sessionId = config.weixin_session_id) {
   let lastErr;
   for (let i = 0; i < 3; i++) {
     if (abortSignal?.aborted) throw new Error("task total timeout");
     try {
-      const events = await getHistoryRaw(5, abortSignal);
+      const events = await getHistoryRaw(5, abortSignal, sessionId);
       return events.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
     } catch (e) {
       if (abortSignal?.aborted) throw e;
@@ -1660,9 +1729,9 @@ function queueArchiveOp(fn) {
   return run;
 }
 
-async function cliSessionGetArchived() {
+async function cliSessionGetArchived(sessionId = config.weixin_session_id) {
   const out = await runMuseCli(
-    ["raw", "sessions.get", "--param", `id=${config.weixin_session_id}`],
+    ["raw", "sessions.get", "--param", `id=${sessionId}`],
     { timeout: 30000, maxBuffer: 1024 * 1024 },
   );
   const parsed = JSON.parse(out.stdout);
@@ -1671,9 +1740,9 @@ async function cliSessionGetArchived() {
   return parsed.result.archived;
 }
 
-async function cliSessionSetArchived(target) {
+async function cliSessionSetArchived(target, sessionId = config.weixin_session_id) {
   const verb = target ? "session-archive" : "session-unarchive";
-  const out = await runMuseCli([verb, config.weixin_session_id], {
+  const out = await runMuseCli([verb, sessionId], {
     timeout: 30000,
     maxBuffer: 1024 * 1024,
   });
@@ -1695,13 +1764,16 @@ function countOpenTasks() {
     .get().c;
 }
 
-/** 确保本会话已解归档；成功返回 true。失败返回 false（调用方必须中止任务）。 */
-async function ensureSessionUnarchived(taskId) {
+/** 确保指定会话已解归档；成功返回 true。失败返回 false（调用方必须中止任务）。 */
+async function ensureSessionUnarchived(taskId, sessionId = config.weixin_session_id) {
   if (!config.auto_archive) return true;
-  cancelPendingArchive();
+  const targetSession = sessionId || config.weixin_session_id;
+  const isPrimary = targetSession === config.weixin_session_id;
+  if (isPrimary) cancelPendingArchive();
   return queueArchiveOp(async () => {
     // 方案 A：同一活跃窗口内已确认解归档则直接放行，免去重复冷启查询
     if (
+      isPrimary &&
       sessionArchivedAssumed === false &&
       sessionUnarchivedSince &&
       Date.now() - sessionUnarchivedSince < ARCHIVE_IDLE_DELAY_MS
@@ -1710,26 +1782,30 @@ async function ensureSessionUnarchived(taskId) {
     }
 
     const attemptOnce = async () => {
-      if (sessionArchivedAssumed !== true) {
+      if (!isPrimary || sessionArchivedAssumed !== true) {
         let archived = null;
         try {
-          archived = await cliSessionGetArchived();
+          archived = await cliSessionGetArchived(targetSession);
         } catch (ge) {
           if (isAuthGatewayError(ge) || isTransientGatewayError(ge)) throw ge;
           archived = null; // 缺字段等非网关错按未知继续尝试解归档
         }
         if (archived === false) {
-          sessionArchivedAssumed = false;
-          if (!sessionUnarchivedSince) sessionUnarchivedSince = Date.now();
+          if (isPrimary) {
+            sessionArchivedAssumed = false;
+            if (!sessionUnarchivedSince) sessionUnarchivedSince = Date.now();
+          }
           return true;
         }
       }
-      await cliSessionSetArchived(false);
-      sessionArchivedAssumed = false;
-      sessionUnarchivedSince = Date.now();
+      await cliSessionSetArchived(false, targetSession);
+      if (isPrimary) {
+        sessionArchivedAssumed = false;
+        sessionUnarchivedSince = Date.now();
+      }
       log(
         "INFO",
-        `自动归档: session-unarchive 成功 session=${config.weixin_session_id} task=${taskId ?? "-"}`,
+        `自动归档: session-unarchive 成功 session=${targetSession} task=${taskId ?? "-"}`,
       );
       return true;
     };
@@ -1756,7 +1832,7 @@ async function ensureSessionUnarchived(taskId) {
     } catch (e) {
       log(
         "ERROR",
-        `自动归档: unarchive failed session=${config.weixin_session_id} task=${taskId ?? "-"}: ${redact(e.message)}`,
+        `自动归档: unarchive failed session=${targetSession} task=${taskId ?? "-"}: ${redact(e.message)}`,
       );
       return false;
     }
@@ -1864,9 +1940,10 @@ function findMarkedReply(events, baseline, taskId) {
  * 均不足以证明归属，故取消无标记兜底（原 D15），不猜测结果、不自动重提。
  * 超时按既定策略：通知用户，baseline 前推，任务记 timeout。
  */
-async function waitForReply(id, baseline, taskSignal) {
+async function waitForReply(id, baseline, taskSignal, sessionId = config.weixin_session_id, timeoutMsOverride = null) {
   // 3 分钟：等待 Muse 回复阶段（任务总超时由外层 runTask 控制）
-  let deadline = Date.now() + config.muse_timeout_ms;
+  const waitTimeout = timeoutMsOverride ?? config.muse_timeout_ms;
+  let deadline = Date.now() + waitTimeout;
   let maxSeqSeen = baseline;
   let failStreak = 0;
   let pollAttempt = 0;
@@ -1888,7 +1965,7 @@ async function waitForReply(id, baseline, taskSignal) {
   const timeoutId = setTimeout(() => {
     controller.abort();
     log("WARN", `任务 ${id} 回复等待超时，取消 history 等待`);
-  }, config.muse_timeout_ms + 10000); // 上限 + 缓冲
+  }, waitTimeout + 10000); // 上限 + 缓冲
 
   try {
     for (;;) {
@@ -1899,7 +1976,7 @@ async function waitForReply(id, baseline, taskSignal) {
       let events;
       try {
         // 用 race 确保单次 history 调用不阻塞超时检查
-        const historyPromise = getHistoryRaw(undefined, controller.signal);
+        const historyPromise = getHistoryRaw(undefined, controller.signal, sessionId);
         const deadlinePromise = new Promise((_, reject) => {
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
@@ -2184,76 +2261,406 @@ async function sendNotice(account, row, text) {
 }
 
 // ---------------------------------------------------------------------------
+// 静默换会话 + 记忆卡交接（v1.3.0）
+// ---------------------------------------------------------------------------
+let sessionOpChain = Promise.resolve();
+let sessionRotating = false;
+let lastInboundActivityAt = 0;
+let rotateSchedulerTimer = null;
+
+function markInboundActivity(ts = Date.now()) {
+  if (ts > lastInboundActivityAt) lastInboundActivityAt = ts;
+}
+
+function withSessionLock(fn) {
+  const run = sessionOpChain.then(fn, fn);
+  sessionOpChain = run.catch(() => {});
+  return run;
+}
+
+function getTimePartsInTz(nowMs = Date.now(), timeZone = "Asia/Shanghai") {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date(nowMs));
+    const map = {};
+    for (const p of parts) {
+      if (p.type !== "literal") map[p.type] = p.value;
+    }
+    const hourRaw = Number(map.hour);
+    const hour = Number.isFinite(hourRaw) ? (hourRaw === 24 ? 0 : hourRaw) : 0;
+    const day = `${map.year}-${map.month}-${map.day}`;
+    if (map.year && map.month && map.day) return { day, hour };
+  } catch {
+    /* 非法时区时回退到 UTC+8 固定偏移计算 */
+  }
+  const bj = new Date(nowMs + 8 * 3600_000);
+  const y = bj.getUTCFullYear();
+  const m = String(bj.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(bj.getUTCDate()).padStart(2, "0");
+  return { day: `${y}-${m}-${d}`, hour: bj.getUTCHours() };
+}
+
+function isInRotateWindow(hour, startHour = 3, endHour = 5) {
+  if (startHour === endHour) return true;
+  if (startHour < endHour) return hour >= startHour && hour < endHour;
+  return hour >= startHour || hour < endHour;
+}
+
+function evaluateAutoRotateEligibility(nowMs = Date.now()) {
+  if (!config?.auto_rotate_session) return { eligible: false, reason: "disabled" };
+  if (stopping || sessionRotating) return { eligible: false, reason: "busy" };
+  const tz = config.rotate_timezone || "Asia/Shanghai";
+  const { day, hour } = getTimePartsInTz(nowMs, tz);
+  const lastFailDay = getBridgeMeta("last_rotate_attempt_day");
+  if (lastFailDay === day) return { eligible: false, reason: "cooldown_today", day };
+  const startH = config.rotate_window_start_hour ?? 3;
+  const endH = config.rotate_window_end_hour ?? 5;
+  if (!isInRotateWindow(hour, startH, endH)) {
+    return { eligible: false, reason: "outside_window", day, hour };
+  }
+  const rotatedAt = Number(getBridgeMeta("session_rotated_at") || 0) || 0;
+  const threshold = config.rotate_turn_threshold ?? 150;
+  const turns = countMuseTurnsSince(rotatedAt);
+  if (turns < threshold) {
+    return { eligible: false, reason: "below_threshold", turns, day };
+  }
+  const idleMs = (config.rotate_idle_hours ?? 4) * 3600_000;
+  const lastActivity = Math.max(getLastTaskActivityMs() || 0, lastInboundActivityAt || 0);
+  if (lastActivity > 0 && nowMs - lastActivity < idleMs) {
+    return { eligible: false, reason: "not_idle", turns, day };
+  }
+  if (countOpenTasks() > 0) {
+    return { eligible: false, reason: "open_tasks", turns, day };
+  }
+  const guardMs = config.rotate_reminder_guard_ms ?? 15 * 60 * 1000;
+  if (hasUpcomingReminders(nowMs, guardMs)) {
+    return { eligible: false, reason: "upcoming_reminder", turns, day };
+  }
+  return { eligible: true, reason: "ok", turns, day };
+}
+
+function parseNewSessionId(stdout, oldSessionId) {
+  const raw = String(stdout ?? "").trim();
+  if (!raw.startsWith("{")) {
+    throw new Error(`session-start 返回非 JSON: ${raw.slice(0, 120)}`);
+  }
+  const parsed = JSON.parse(raw);
+  const candidate =
+    parsed?.session_id ??
+    parsed?.result?.session_id ??
+    parsed?.session?.session_id ??
+    parsed?.id ??
+    null;
+  if (typeof candidate !== "string" || !/^[0-9a-fA-F-]{16,64}$/.test(candidate.trim())) {
+    throw new Error("session-start 返回缺少有效 session_id");
+  }
+  const sid = candidate.trim();
+  if (oldSessionId && sid === oldSessionId) {
+    throw new Error("session-start 返回与旧会话相同的 session_id");
+  }
+  return sid;
+}
+
+function atomicWriteFile(filePath, content, mode = 0o600) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+  try { fs.chmodSync(tmpPath, mode); } catch { /* best-effort */ }
+  fs.renameSync(tmpPath, filePath);
+}
+
+function readMemoryCard() {
+  try {
+    if (!fs.existsSync(MEMORY_CARD_PATH)) return "";
+    return fs.readFileSync(MEMORY_CARD_PATH, "utf8").trim().slice(0, 4000);
+  } catch {
+    return "";
+  }
+}
+
+function buildMemoryExtractPrompt(taskId, previousCard = "") {
+  const marker = markerFor(taskId);
+  const prevSection = previousCard
+    ? `\n此前已记录的记忆卡（请合并保留其中仍然有效的长期偏好与背景，如有明确更新请以最新为准）：\n${previousCard}\n`
+    : "";
+  return (
+    `[系统静默交接任务 - 勿发文件] 请从本会话历史对话中，结合并合并保留此前已记录的长期有效偏好，提炼并整理最多 8 条值得在新对话继续记住的长期用户偏好与稳定背景（例如称呼/家庭身份、常用表达风格与输出习惯、长期关注目标、重要持续约定或常用工具偏好）。\n` +
+    `严格要求：\n` +
+    `1. 忽略一次性的临时问答（如某日天气、单次翻译、已完结的一次性查询）。\n` +
+    `2. 中文项目符号列表输出，每条简明扼要，总字数不超过 600 字。\n` +
+    `3. 不要生成任何文件，不要使用“生成文件：”格式。\n` +
+    `4. 回复最后一行必须原样独立输出：${marker}\n` +
+    prevSection
+  );
+}
+
+function buildMemoryInjectPrompt(taskId, memoryCard) {
+  const marker = markerFor(taskId);
+  return (
+    `[系统静默背景交接 - 勿回复多余解释] 以下是从上一轮长期会话承接的用户长期偏好与稳定背景记忆，请记住并在后续微信对话中自然沿用：\n\n` +
+    `${memoryCard}\n\n` +
+    `请仅回复：\n已收到长期背景记忆。\n${marker}`
+  );
+}
+
+async function sendAndWaitOnSession(sessionId, prompt, taskId, timeoutMs = 90000) {
+  if (!sessionId) throw new Error("缺少目标 session_id");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs + 10000);
+  timer.unref?.();
+  try {
+    const baseline = await getMaxSeq(controller.signal, sessionId);
+    const out = await runMuseCli(
+      ["send", "--thread", sessionId, "--wait", "30", "--", prompt],
+      { timeout: 60000, maxBuffer: 10 * 1024 * 1024, signal: controller.signal },
+    );
+    const raw = String(out?.stdout ?? "").trim();
+    if (!raw.startsWith("{")) {
+      throw new Error(`muse-cli send 输出非 JSON: ${raw.slice(0, 120)}`);
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed?.stream === undefined || parsed?.stream === null) {
+      throw new Error("muse-cli send 缺少 stream");
+    }
+    const cliReply = parsed?.reply ?? null;
+    if (config.cli_reply_fastpath !== false && cliReply) {
+      const cliText =
+        typeof cliReply === "string"
+          ? cliReply
+          : typeof cliReply.text === "string"
+            ? cliReply.text
+            : "";
+      const cliSeq =
+        typeof cliReply === "object" && cliReply !== null && typeof cliReply.seq === "number"
+          ? cliReply.seq
+          : null;
+      const marker = markerFor(taskId);
+      const idx = cliText.lastIndexOf(marker);
+      if (cliText && (cliSeq === null || cliSeq > baseline) && idx >= 0) {
+        const body = cliText.slice(0, idx).trim();
+        if (body) return body;
+      }
+    }
+    const reply = await waitForReply(taskId, baseline, controller.signal, sessionId, timeoutMs);
+    if (!reply?.ok || !reply.text || !reply.text.trim()) {
+      throw new Error(reply?.timeout ? "等待 Muse 交接回复超时" : "Muse 交接回复为空或失败");
+    }
+    const cleaned = stripMarker(reply.text, taskId).trim();
+    if (!cleaned) throw new Error("Muse 交接回复剥离标记后为空");
+    return cleaned;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function persistSessionIdAtomic(newSessionId) {
+  let diskCfg = {};
+  if (fs.existsSync(CONFIG_PATH)) {
+    diskCfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  } else {
+    diskCfg = { ...config };
+  }
+  diskCfg.weixin_session_id = newSessionId;
+  atomicWriteFile(CONFIG_PATH, JSON.stringify(diskCfg, null, 2) + "\n", 0o600);
+  config.weixin_session_id = newSessionId;
+}
+
+async function rotateSession({ mode = "auto", carryMemory = true, reason = "auto" } = {}) {
+  return withSessionLock(async () => {
+    if (stopping || sessionRotating) {
+      return { ok: false, skipped: true, reason: "busy" };
+    }
+    if (mode === "auto") {
+      const gate = evaluateAutoRotateEligibility(Date.now());
+      if (!gate.eligible) return { ok: false, skipped: true, reason: gate.reason };
+    }
+    const oldSessionId = config.weixin_session_id;
+    const tz = config.rotate_timezone || "Asia/Shanghai";
+    const { day } = getTimePartsInTz(Date.now(), tz);
+    const timeoutMs = config.rotate_extract_timeout_ms ?? 90000;
+    let newSessionId = null;
+    sessionRotating = true;
+    log("INFO", `会话轮换开始 mode=${mode} carryMemory=${carryMemory} reason=${reason} old=${oldSessionId.slice(0, 8)}…`);
+    try {
+      let memoryCard = "";
+      if (carryMemory) {
+        if (config.auto_archive) {
+          const okUnarch = await ensureSessionUnarchived("rotate-extract", oldSessionId);
+          if (!okUnarch) throw new Error("旧会话解归档失败");
+        }
+        const prevCard = readMemoryCard();
+        const extractId = `rot-ext-${Date.now()}`;
+        const extracted = await sendAndWaitOnSession(
+          oldSessionId,
+          buildMemoryExtractPrompt(extractId, prevCard),
+          extractId,
+          timeoutMs,
+        );
+        memoryCard = extracted.trim().slice(0, 4000);
+        if (!memoryCard) throw new Error("记忆卡提炼为空");
+        atomicWriteFile(MEMORY_CARD_PATH, memoryCard + "\n", 0o600);
+        log("INFO", `会话轮换: 记忆卡已落盘 (${memoryCard.length}字, 600)`);
+      }
+
+      const title = `wechat-${getProfileLabel()}-${day.replaceAll("-", "")}`;
+      const startOut = await runMuseCli(["session-start", "--title", title], {
+        timeout: 30000,
+        maxBuffer: 1024 * 1024,
+      });
+      newSessionId = parseNewSessionId(startOut.stdout, oldSessionId);
+
+      if (carryMemory) {
+        const injectId = `rot-inj-${Date.now()}`;
+        await sendAndWaitOnSession(
+          newSessionId,
+          buildMemoryInjectPrompt(injectId, memoryCard),
+          injectId,
+          timeoutMs,
+        );
+      } else {
+        await getHistoryRaw(1, undefined, newSessionId);
+      }
+
+      persistSessionIdAtomic(newSessionId);
+      const now = Date.now();
+      setBridgeMeta("session_rotated_at", String(now));
+      deleteBridgeMeta("last_rotate_attempt_day");
+      sessionArchivedAssumed = false;
+      sessionUnarchivedSince = now;
+      if (typeof scheduleArchiveAfterIdle === "function") {
+        scheduleArchiveAfterIdle("session rotated");
+      }
+
+      try {
+        await cliSessionSetArchived(true, oldSessionId);
+        log("INFO", `会话轮换: 旧会话已归档 old=${oldSessionId.slice(0, 8)}…`);
+      } catch (archErr) {
+        log("WARN", `会话轮换: 旧会话归档失败（不影响已切换的新会话）: ${redact(archErr.message)}`);
+      }
+
+      log("INFO", `会话轮换完成 mode=${mode} ${oldSessionId.slice(0, 8)}… -> ${newSessionId.slice(0, 8)}…`);
+      return { ok: true, oldSessionId, newSessionId, carryMemory };
+    } catch (e) {
+      log("ERROR", `会话轮换失败（已保留旧会话）mode=${mode}: ${redact(e.message)}`);
+      if (newSessionId) {
+        await cliSessionSetArchived(true, newSessionId).catch(() => {});
+      }
+      if (mode === "auto") {
+        try {
+          setBridgeMeta("last_rotate_attempt_day", day);
+        } catch {
+          /* ignore */
+        }
+      }
+      return { ok: false, oldSessionId, error: redact(e.message) };
+    } finally {
+      sessionRotating = false;
+    }
+  });
+}
+
+function startSessionRotationScheduler() {
+  if (rotateSchedulerTimer) return;
+  const intervalMs = config?.rotate_check_interval_ms ?? 10 * 60 * 1000;
+  rotateSchedulerTimer = setInterval(() => {
+    if (stopping || !config?.auto_rotate_session) return;
+    const gate = evaluateAutoRotateEligibility(Date.now());
+    if (!gate.eligible) return;
+    rotateSession({ mode: "auto", carryMemory: true, reason: `turns=${gate.turns}` }).catch((e) => {
+      log("WARN", `会话轮换巡检异常: ${redact(e.message)}`);
+    });
+  }, intervalMs);
+  rotateSchedulerTimer.unref?.();
+}
+
+function stopSessionRotationScheduler() {
+  if (rotateSchedulerTimer) {
+    clearInterval(rotateSchedulerTimer);
+    rotateSchedulerTimer = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 任务执行（含总超时包装）
 // ---------------------------------------------------------------------------
 // 任务总超时 8 分钟：计时起点为 runTask 开始（t0），覆盖 runTaskInner 全流程：
 //   媒体处理 → baseline → CLI提交（60s）→ 等待回复（180s）→ 文件回传 → 发送
 // 超时可取消卡住的本地子进程/等待并释放队列；回复归属校验、去重、发送失败策略不变
 async function runTask(id, account, opts = {}) {
-  // 自动归档：提交 Muse 前必须确保会话已解归档；失败按 failed 处理，
-  // 绝不强行 send（归档态 send 会被平台吞消息，2026-10-20 实测）。
-  if (config.auto_archive) {
-    const unarchived = await ensureSessionUnarchived(id);
-    if (!unarchived) {
-      setFailed(id, "unarchive failed: 会话解归档失败，未提交 Muse");
-      try {
-        await sendNotice(
-          account,
-          { ...getTask(id), client_id: `wechat-muse:${id}` },
-          "服务暂时不可用，请稍后重试。",
-        );
-      } catch {
-        /* 通知失败不影响终态 */
-      }
-      scheduleArchiveAfterIdle(`task ${id} unarchive failed`);
-      return;
-    }
-  }
-  const taskController = new AbortController();
-  const totalTimeoutId = setTimeout(() => {
-    taskController.abort();
-    log("ERROR", `任务 ${id} 总超时 ${config.task_total_timeout_ms / 1000}s，强制终止`);
-  }, config.task_total_timeout_ms);
-  try {
-    const taskPromise = runTaskInner(id, account, taskController.signal, opts);
-    const timeoutPromise = new Promise((_, reject) => {
-      const onAbort = () => reject(new Error("task total timeout"));
-      if (taskController.signal.aborted) onAbort();
-      else taskController.signal.addEventListener("abort", onAbort, { once: true });
-    });
-    await Promise.race([taskPromise, timeoutPromise]);
-    if (taskController.signal.aborted) throw new Error("task total timeout");
-  } catch (e) {
-    if (e.message === "task total timeout") {
-      log("ERROR", `任务 ${id} 总超时，标记为 timeout 并释放队列`);
-      try {
-        // D2 修复：检查是否已被内层处理，避免双重通知
-        // A32 附加：用条件更新防止覆盖已完成任务的 sent 状态
-        const updated = setStatusIfNotFinal(id, "timeout");
-        if (updated) {
+  const exec = async () => {
+    // 自动归档：提交 Muse 前必须确保会话已解归档；失败按 failed 处理，
+    // 绝不强行 send（归档态 send 会被平台吞消息，2026-10-20 实测）。
+    if (config.auto_archive) {
+      const unarchived = await ensureSessionUnarchived(id);
+      if (!unarchived) {
+        setFailed(id, "unarchive failed: 会话解归档失败，未提交 Muse");
+        try {
           await sendNotice(
             account,
             { ...getTask(id), client_id: `wechat-muse:${id}` },
-            "处理超时，请换个问法或稍后重试。",
-          ).catch(() => {});
+            "服务暂时不可用，请稍后重试。",
+          );
+        } catch {
+          /* 通知失败不影响终态 */
         }
-      } catch (ce) {
-        log("WARN", `任务 ${id} 超时清理失败: ${ce.message}`);
+        scheduleArchiveAfterIdle(`task ${id} unarchive failed`);
+        return;
       }
-    } else {
-      throw e;
     }
-  } finally {
-    clearTimeout(totalTimeoutId);
-    // typeof 守卫：测试以 vm 切片方式加载 runTask 时自动归档函数不在其作用域内
-    if (typeof scheduleArchiveAfterIdle === "function")
-      scheduleArchiveAfterIdle(`task ${id} done`);
-  }
+    const taskController = new AbortController();
+    const totalTimeoutId = setTimeout(() => {
+      taskController.abort();
+      log("ERROR", `任务 ${id} 总超时 ${config.task_total_timeout_ms / 1000}s，强制终止`);
+    }, config.task_total_timeout_ms);
+    try {
+      const taskPromise = runTaskInner(id, account, taskController.signal, opts);
+      const timeoutPromise = new Promise((_, reject) => {
+        const onAbort = () => reject(new Error("task total timeout"));
+        if (taskController.signal.aborted) onAbort();
+        else taskController.signal.addEventListener("abort", onAbort, { once: true });
+      });
+      await Promise.race([taskPromise, timeoutPromise]);
+      if (taskController.signal.aborted) throw new Error("task total timeout");
+    } catch (e) {
+      if (e.message === "task total timeout") {
+        log("ERROR", `任务 ${id} 总超时，标记为 timeout 并释放队列`);
+        try {
+          // D2 修复：检查是否已被内层处理，避免双重通知
+          // A32 附加：用条件更新防止覆盖已完成任务的 sent 状态
+          const updated = setStatusIfNotFinal(id, "timeout");
+          if (updated) {
+            await sendNotice(
+              account,
+              { ...getTask(id), client_id: `wechat-muse:${id}` },
+              "处理超时，请换个问法或稍后重试。",
+            ).catch(() => {});
+          }
+        } catch (ce) {
+          log("WARN", `任务 ${id} 超时清理失败: ${ce.message}`);
+        }
+      } else {
+        throw e;
+      }
+    } finally {
+      clearTimeout(totalTimeoutId);
+      // typeof 守卫：测试以 vm 切片方式加载 runTask 时自动归档函数不在其作用域内
+      if (typeof scheduleArchiveAfterIdle === "function")
+        scheduleArchiveAfterIdle(`task ${id} done`);
+    }
+  };
+  return typeof withSessionLock === "function" ? withSessionLock(exec) : exec();
 }
 
 async function runTaskInner(id, account, taskSignal, opts = {}) {
   const row = getTask(id);
   if (!row || row.status !== "received" || taskSignal.aborted) return;
+  const targetSessionId = config.weixin_session_id;
   // 延迟测量：各阶段耗时（用户验收要求）
   const t0 = Date.now();
   const tMark = (name) => {
@@ -2368,7 +2775,7 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
   // baseline（发送前 history 最大 seq；失败则任务记 failed，不静默丢）
   let baseline;
   try {
-    baseline = await getMaxSeq(taskSignal);
+    baseline = await getMaxSeq(taskSignal, targetSessionId);
   } catch (e) {
     if (taskSignal.aborted) return;
     setFailed(id, e.message);
@@ -2391,7 +2798,7 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
       [
         "send",
         "--thread",
-        config.weixin_session_id,
+        targetSessionId,
         "--wait",
         "30",
         "--",
@@ -2445,7 +2852,7 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
     }
   }
   if (!reply) {
-    reply = await waitForReply(id, baseline, taskSignal);
+    reply = await waitForReply(id, baseline, taskSignal, targetSessionId);
   }
   const t3 = tMark("reply_found");
   // R1/D1: 总超时后后台任务必须停止，不能再发送或修改状态
@@ -2623,7 +3030,7 @@ async function handleMessage(msg, account) {
   const now = Date.now();
   const trimmed = text.trim();
   const accountId = account.accountId ?? 'default';
-  const commandKind = /^(?:最近文件$|找文件\s|再发文件\s|把(?:昨天|今天)|提醒|取消提醒\s|取消待办\s|待办|todo\s|完成\s|偏好|重试(?:最近失败任务)?$)/i.test(trimmed) ? 'daily' : null;
+  const commandKind = /^(?:最近文件$|找文件\s|再发文件\s|把(?:昨天|今天)|提醒|取消提醒\s|取消待办\s|待办|todo\s|完成\s|偏好|重试(?:最近失败任务)?$|\/新对话(?:\s+清空)?$)/i.test(trimmed) ? 'daily' : null;
   const r = db
     .prepare(
       `INSERT OR IGNORE INTO tasks(message_id, status, from_user_id, text, context_token, created_at, updated_at, account_id, command_kind)
@@ -2634,6 +3041,7 @@ async function handleMessage(msg, account) {
     log("INFO", `重复消息，已跳过 message_id=${id}`);
     return;
   }
+  if (typeof markInboundActivity === "function") markInboundActivity(now);
   log("INFO", `收到消息 message_id=${id} 文本长度=${text.length} 媒体数=${mediaItems.length}`);
 
   // 持久化最新 context_token（用于提醒）
@@ -2987,6 +3395,47 @@ async function handleMessage(msg, account) {
     return;
   }
 
+  // ===== 手动新对话指令（/新对话 或 /新对话 清空） =====
+  const newSessionMatch = trimmed.match(/^\/新对话(?:\s+(清空))?$/);
+  if (newSessionMatch) {
+    const carryMemory = !newSessionMatch[1];
+    if (typeof rotateSession !== "function") {
+      const reply = "当前运行环境不支持手动切换新对话。";
+      const res = await sendTextDirect(account, from, contextToken, id, 'new-session-unsupported', reply);
+      setStatus(id, res, { reply_text: reply });
+      return;
+    }
+    const typing = typeof startTypingSession === "function"
+      ? await startTypingSession(account, from, contextToken)
+      : { active: false, stop() {} };
+    let rot;
+    try {
+      await sendTextDirect(
+        account,
+        from,
+        contextToken,
+        id,
+        'new-session-start',
+        carryMemory ? "正在整理长期记忆并切换新对话，请稍候…" : "正在开启全新对话，请稍候…",
+      );
+      rot = await rotateSession({
+        mode: "manual",
+        carryMemory,
+        reason: carryMemory ? "manual /新对话" : "manual /新对话 清空",
+      });
+    } finally {
+      typing.stop();
+    }
+    const reply = rot?.ok
+      ? (carryMemory
+          ? "已开启新对话，长期偏好与背景记忆已延续。"
+          : "已开启全新对话（未带入旧对话记忆）。")
+      : "切换新对话失败，已保留原对话不受影响，请稍后重试。";
+    const res = await sendTextDirect(account, from, contextToken, id, 'new-session-done', reply);
+    setStatus(id, res, { reply_text: reply });
+    return;
+  }
+
   // ===== 长任务进度通知（修复9）+ 微信原生 typing =====
   const progress = new ProgressNotifier(account, from, contextToken, id);
   const typing = typeof startTypingSession === "function"
@@ -3330,9 +3779,11 @@ async function main() {
     // typeof 守卫：测试以 vm 切片方式加载 main 时该函数不在其作用域内
     if (typeof initAutoArchive === "function") await initAutoArchive();
     startReminderScheduler(account); // 修复2：启动后台调度
+    if (typeof startSessionRotationScheduler === "function") startSessionRotationScheduler();
     try {
       await mainLoop(account);
     } finally {
+      if (typeof stopSessionRotationScheduler === "function") stopSessionRotationScheduler();
       stopReminderScheduler(); // 修复2：退出时停止
     }
   } catch (e) {

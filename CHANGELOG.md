@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.3.0 — 2026-12-11
+
+静默自动换会话、长期记忆卡交接与手动 `/新对话` 指令。
+
+- **按 Profile 独立配置与时区安全门禁**：`bridge.js` 新增默认关闭的 `auto_rotate_session`、`rotate_turn_threshold`（150 轮）、`rotate_window_start_hour`/`end_hour`（`03:00–05:00`）、`rotate_timezone`（默认 `Asia/Shanghai`，避免 EST/UTC 宿主机时区偏差）、`rotate_idle_hours`（4 小时）与提醒守卫阈值（15 分钟内无待发提醒）。
+- **四重静默条件与任务级互斥锁**：在 `tasks.db` 新增 `bridge_meta` 记录 `session_rotated_at` 与 `last_rotate_attempt_day`；仅统计上次换会话后 `status='sent'` 且 `command_kind IS NULL` 的真实 Muse 对话轮次；通过任务级并发锁 `withSessionLock` 串行化换会话与正常任务，避免新消息撞车旧会话；自动模式全程零气泡、零 typing，单日失败一次即冷却至次日凌晨再试。
+- **五步无感交接与安全底线**：显式传入 `oldSessionId` / `newSessionId`（不依赖全局配置隐式切换）→ 合并保留此前长期偏好提炼 ≤8 条记忆卡并原子写入 `state/memory-card.md`（权限 `600`，不入库不进日志）→ `muse-cli session-start` 建新会话并静默注入验活 → 原子更新磁盘 `config.json` 与进程内存 `config.weixin_session_id`（免重启即刻生效）→ 尽力归档旧会话。任一步失败立即中止保留旧会话，`reminders` / `todos` / `file_index` / `user_prefs` 表不受影响。
+- **手动 `/新对话` 指令**：全 profile 可用，支持 `/新对话`（合并延续长期记忆卡）与 `/新对话 清空`（纯净新建不带旧记忆），触发输入态与首尾简短提示。
+- **测试与文档**：新增 `tests/v130-session-rotate.test.mjs`，同步更新 `bridge/config.example.json`、`docs/DAILY_TOOLS.md`、`docs/DEPLOY.md` 与 `docs/ROADMAP.md`。
+
 ## 1.2.0 — 2026-12-11
 
 直连版只读告警补强、解归档容错、降冷启开销（方案 A）与回复体感优化。
