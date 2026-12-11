@@ -103,7 +103,7 @@ function loadConfig() {
     muse_poll_interval_ms: 4000,
     cli_reply_fastpath: true,
     typing_indicator: true,
-    progress_first_delay_ms: 25000,
+    progress_first_delay_ms: 60000,
     history_limit: 50,
     history_call_timeout_ms: 15000, // 单次 history 调用超时 15 秒，可取消
     ...cfg,
@@ -2948,7 +2948,7 @@ async function handleMessage(msg, account) {
       const reply = `正在重试上次失败的任务。`;
       const res = await sendTextDirect(account, from, contextToken, id, 'retry-created', reply);
       setStatus(id, res, { reply_text: reply });
-      progress.start(typing.active ? (config.progress_first_delay_ms ?? 25000) : 10000);
+      progress.start(typing.active ? (config.progress_first_delay_ms ?? 60000) : 10000);
       await runTask(result.newId, account, { onReplyFound: () => progress.stop() });
     } finally {
       typing.stop();
@@ -2992,7 +2992,7 @@ async function handleMessage(msg, account) {
   const typing = typeof startTypingSession === "function"
     ? await startTypingSession(account, from, contextToken)
     : { active: false, stop() {} };
-  progress.start(typing.active ? (config.progress_first_delay_ms ?? 25000) : 10000);
+  progress.start(typing.active ? (config.progress_first_delay_ms ?? 60000) : 10000);
   try {
     // 有媒体：先下载，再执行任务（进度覆盖下载阶段）
     if (hasMedia) {

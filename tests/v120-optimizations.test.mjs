@@ -224,7 +224,7 @@ test('cleanReplyForWechat gently strips headings/bold/strike, converts links, pr
   assert.equal(rawMd, '## 标题\n**粗体**');
 });
 
-// ===== 5. ProgressNotifier 支持 25000ms 延迟与默认 10000ms 回退 =====
+// ===== 5. ProgressNotifier 支持 60000ms 延迟与默认 10000ms 回退 =====
 test('ProgressNotifier supports deferred firstDelayMs when typing is active', () => {
   const progCode = bridgeSrc.slice(
     bridgeSrc.indexOf('class ProgressNotifier'),
@@ -236,8 +236,8 @@ test('ProgressNotifier supports deferred firstDelayMs when typing is active', ()
     clearTimeout: () => {},
   });
   vm.runInContext(progCode, scope);
-  vm.runInContext('new ProgressNotifier({}, "u", "c", "m1").start(25000); new ProgressNotifier({}, "u", "c", "m2").start();', scope);
-  assert.deepEqual(timers, [25000, 90000, 240000, 10000, 90000, 240000]);
+  vm.runInContext('new ProgressNotifier({}, "u", "c", "m1").start(60000); new ProgressNotifier({}, "u", "c", "m2").start();', scope);
+  assert.deepEqual(timers, [60000, 90000, 240000, 10000, 90000, 240000]);
 });
 
 // ===== 6. direct-monitor.sh 只读、Telegram [wechat-bridge] 前缀、去重与恢复 =====

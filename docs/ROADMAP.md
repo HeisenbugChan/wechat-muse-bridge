@@ -11,12 +11,12 @@
 - **质量与工程化防线**：修复测试上下文与 CI 构建，新增 Python 网关语法检查与自动化隐私守卫测试（`tests/privacy-guard.test.mjs`）；补齐 Issue/PR 模板、Release 自动分类与浅/深色双适配文档视觉。
 - **同步核心运行能力**：正式随 `v1.1.0` 节点发布自动归档隐藏、Tgid 三道关单实例探活、`muse-cli/gateway.py` v2.3 轮换持久化与 AI 部署提示词。
 
-### v1.2.0 — 直连版运维补强、容错与回复体验优化（当前开发 / 主号灰度中）
+### v1.2.0 — 直连版运维补强、容错与回复体验优化（已发布）
 
 - **自有机器直连版只读告警**：在 `deployments/direct/` 增加 `direct-monitor.sh` + `direct-monitor.env.example` 只读巡检脚本（`[wechat-bridge]` 前缀 Telegram 告警、去重与恢复通知，绝不自动重启或改 Unit）。
 - **解归档瞬时故障重试**：为 `bridge/bridge.js` 中幂等的解归档调用补充 1–2 次短退避重试（仅针对 HTTP 502/503/504，遇到 401 立即失败不重试）；归档失败继续保持原“交给 10 分钟兜底”策略。
 - **部署脚本探活对齐**：将 `scripts/deploy.sh` 的 PID 文件检查升级至与 `bridge.js` 一致的 Tgid + cmdline 三道关校验，避免残留 PID 撞上线程 TID 误拒部署。
-- **回复速度与交互体验优化**：落地 `cliReply` 快路径（带 `seq > baseline` / 空标记 / 文件异常回退）、方案 A 精简归档查询 + `gateway.py` 短 TTL 缓存（含旋转指纹同步与 401/404/502 清缓存重试）、微信原生 `sendTyping`（输入态生效时首条进度气泡推迟至 25s）、渐进轮询（`1.5s→2s→3s→4s`）及非 `markdown` 偏好温和清洗（保护 URL/代码块/单 `_`/单 `*`）。
+- **回复速度与交互体验优化**：落地 `cliReply` 快路径（带 `seq > baseline` / 空标记 / 文件异常回退）、方案 A 精简归档查询 + `gateway.py` 短 TTL 缓存（含旋转指纹同步与 401/404/502 清缓存重试）、微信原生 `sendTyping`（输入态生效时首条进度气泡推迟至 60s）、渐进轮询（`1.5s→2s→3s→4s`）及非 `markdown` 偏好温和清洗（保护 URL/代码块/单 `_`/单 `*`）。
 - **登录态观察结论**：持续通过 `api/auth/check` 短 TTL 窗口维持 `gateway.py` v2.3 轮换与长期观察记录更新。
 
 ### v1.3.0 — 端到端体验与验收补齐（按需迭代）
