@@ -1,8 +1,17 @@
 # 安装一个微信连接
 
 需要 Linux、Node.js 22.13 或更高版本、npm，以及已登录的 muse-cli。
-语音、视频和 Office 处理还需要 ffmpeg/ffprobe、faster-whisper、LibreOffice；
+语音消息默认走微信服务端转写，不用装 faster-whisper；视频音轨转写才需要 ffmpeg 和 faster-whisper，Office 处理需要 LibreOffice；
 安装了工具不等于对应格式已通过微信实测。
+
+## 先选部署方式
+
+共享代码相同，部署方式按机器分两个目录，详见 [deployments/README.md](../deployments/README.md)：
+
+- 自有 VPS 直连：`deployments/direct/`，桥放稳定 VPS 上直连 muse.ai，不要隧道、不要看门狗。
+- 临时 VM + 隧道 + 看门狗：`deployments/vm-tunnel/`，桥只能跑在会被替换的临时 VM 上，看门狗必装。
+
+下面是通用安装步骤；取 unit 文件时按选定的目录取，不要用仓库根目录的旧文件。AI 部署直接用 [AI 部署提示词](AI_DEPLOY_PROMPT.md)，它会先问清楚再选路线。
 
 从仓库根目录执行，以下命令假设已设置 `REPO` 为完整仓库的绝对路径：
 
@@ -28,11 +37,11 @@ node "$REPO/scripts/qr-login.mjs" --profile default
 在微信的 ClawBot 对话中测试即可，不需要准备另一个“bot 微信”。凭据保存在此
 profile 的 state/weixin/。已有绑定不能被其他扫码者静默覆盖。
 
-编辑仓库中的 wechat-muse-bridge.service，填写实际 User、HOME、Node 路径和
+编辑选定部署目录里的 unit 文件，填写实际 User、HOME、Node 路径和
 运行目录。代理只在环境确实需要时配置，模板不指定代理地址。
 
 ```bash
-sudo cp "$REPO/wechat-muse-bridge.service" /etc/systemd/system/wechat-muse-bridge.service
+sudo cp "$REPO/deployments/direct/wechat-muse-bridge.service" /etc/systemd/system/wechat-muse-bridge.service  # 临时 VM 版用 deployments/vm-tunnel/ 里的 unit
 sudo systemctl daemon-reload
 sudo systemctl enable --now wechat-muse-bridge.service
 systemctl is-active wechat-muse-bridge.service
@@ -66,7 +75,7 @@ CLI/wrapper，以及它支持 <音频路径> --language zh --output_format txt �
 
 ## faster-whisper 语音转写（视频/语音）
 
-桥接支持视频音轨和语音消息的转写，需要安装 faster-whisper。
+语音消息默认用微信服务端转写，不装也能用；视频音轨转写、以及微信没给转写时的回退，才需要安装 faster-whisper。
 
 ### 安装步骤
 

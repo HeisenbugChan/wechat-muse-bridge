@@ -12,7 +12,7 @@
 - `muse-cli-via-vps.sh`：包装脚本，只给 muse-cli 子进程设 `socks5h://127.0.0.1:11080` 六个代理变量；必须用 `socks5h`（远端 DNS），`socks5` 会在本地解析失败；从仓库取回后先 `chmod +x`
 - `bridge-tunnel-dropin-10-tunnel.conf`：桥服务加 `After` / `Wants=muse-vps-tunnel.service`，保证隧道先起
 - `wechat-muse-bridge.service` / `wechat-muse-bridge-family.service`：当时在 VM 上实际跑的 unit，`User=root`，`Restart=always`，带 `hatch-egress-proxy:3128` 代理变量（微信 iLink 走原出口代理，muse-cli 走隧道）
-- `wechat-muse-bridge-watchdog.sh`：看门狗 v2.4 备份；每 30 分钟跑一次，补回丢失的 unit 文件并拉起服务；10 分钟内预热 401 去重后 ≥3 次即熔断停手并微信告警
+- `wechat-muse-bridge-watchdog.sh`：看门狗 v2.4 备份；每 30 分钟跑一次，补回丢失的 unit 文件并拉起服务；10 分钟内预热 401 去重后 ≥3 次即熔断停手并微信告警。调度不在仓库里：部署时把脚本复制到 $HOME、chmod +x，自己加 cron，例如 `*/30 * * * * /home/YOUR_SERVICE_USER/wechat-muse-bridge-watchdog.sh`
 
 ## 退役
 

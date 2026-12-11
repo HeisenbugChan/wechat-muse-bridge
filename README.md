@@ -27,8 +27,10 @@
 
 共享代码相同，部署方式按机器分两个目录，详见 [deployments/README.md](deployments/README.md)：
 
-- **自有 VPS 直连**（当前生产）：`deployments/direct/`，直连 muse.ai，无隧道、无看门狗。
+- **自有 VPS 直连**（当前生产）：`deployments/direct/`，桥放稳定 VPS 上直连 muse.ai，无隧道、无看门狗。看门狗原本是为临时 VM 准备的。
 - **临时 VM + 隧道 + 看门狗**（已冻结，2026-11-20 版）：`deployments/vm-tunnel/`，只留档。
+
+AI 部署直接用 [AI 部署提示词](docs/AI_DEPLOY_PROMPT.md)，它会先问清楚再选路线。
 
 ## 响应速度实测
 
