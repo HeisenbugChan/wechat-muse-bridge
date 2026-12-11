@@ -16,8 +16,8 @@ bash scripts/add-account.sh family
 1. 使用同一个 Muse 登录创建一个新的对话：`muse-cli session-start`。
 2. 编辑家人目录的 config.json：填写该对话的 weixin_session_id 和 muse_cli_path。
 3. 执行 `node "$REPO/scripts/qr-login.mjs" --profile family`，让家人自己的微信扫码。
-4. 将扫码结果的 userId 填入此 profile 的 ilink_user_id。
-5. 从服务模板创建 wechat-muse-bridge-family.service，修改运行目录和 Node 路径，
+4. 将扫码结果的 userId 填入此 profile 的 ilink_user_id（新建时先填 `<...>` 或 `YOUR_...` 占位符，不要自创 `PENDING_xxx` 之类的值，否则扫码对不上会被拒绝保存）。
+5. 从 `deployments/direct/` 取 wechat-muse-bridge-family.service 模板（临时 VM 才用 `deployments/vm-tunnel/` 里的），修改运行目录和 Node 路径，
    保持同一服务用户和 HOME。启动家人服务，并恢复默认服务。
 6. 两个微信分别发送不同标记，检查回复和附件只出现在各自对话、数据库及目录中。
 

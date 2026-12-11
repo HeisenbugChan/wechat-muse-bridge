@@ -19,6 +19,7 @@
 
 A 路线：有自有 VPS 能跑桥（deployments/direct/）
 - 桥放 VPS 上，muse-cli 直连 muse.ai；不要隧道、不要包装脚本、不要看门狗。
+- 注意：这条路线没有看门狗也没有巡检，401 连败触发 systemd 熔断后会静默停机、无人通知，不要误以为有人盯着。
 - unit 从 deployments/direct/ 取，YOUR_SERVICE_USER 换成实际用户名，MemoryMax、CPUQuota、Restart=on-failure 照模板来，不要改成 Restart=always。
 - 不装 faster-whisper（见第 3 节语音）。
 
@@ -46,6 +47,7 @@ B 路线：没有自有 VPS 能跑桥，桥只能跑在临时 VM 上（deploymen
 
 4. 配置和扫码
 - 从 bridge/config.example.json 复制 config.json，填 muse_cli_path（直连版直接指 venv 的 muse-cli；VM 版装了隧道才指包装脚本，否则直接指 muse-cli）、weixin_session_id（muse-cli session-start 新建的对话编号，每个 profile 独立，绝不共用）、ilink_user_id（扫码登录后从日志取）。
+- 新建 profile 时 ilink_user_id 先填 `<...>` 或 `YOUR_...` 形式的占位符，不要自创 `PENDING_xxx` 之类的值——qr-login.mjs 只认 `YOUR_`、`REPLACE_`、`<` 开头当占位符，其他值会被当成已绑定用户，扫码对不上就拒绝保存。
 - 扫码：node scripts/qr-login.mjs --profile <名字>，二维码 5 分钟过期；主号用主号微信扫，家人 profile 用家人本人微信扫；已有绑定不能被其他扫码者静默覆盖，扫码者和已绑定 userId 对不上要拒绝覆盖。绝不把默认微信的 state 复制给家人 profile。
 
 5. 服务和验收
@@ -53,7 +55,7 @@ B 路线：没有自有 VPS 能跑桥，桥只能跑在临时 VM 上（deploymen
 - 验收按 docs/ACCEPTANCE.md：日志出现“Muse 连接预热成功”；在微信里发唯一标记要求原样回复，不要机械前缀；要两个附件且能在微信里打开；跑 bash scripts/verify.sh <profile> <标记> 核对部署哈希、单消费者和逐段逐附件回执；家人 profile 分开测。只看服务 active 和数据库 sent 不算通过；systemd active 不等于桥能收发。
 
 6. 升级和回滚（只在升级已有桥时走）
-- 按 docs/UPGRADE.md：先停消费者（默认和家人 profile 都停，确认没有前台手动启动的 bridge.js）；用 sqlite3 .backup 备份 tasks.db，不要直接 cp（WAL 模式会备坏）；备份 bridge.js（带时间戳）；node --check 加 sha256sum 核对哈希；再跑 scripts/deploy.sh；启动后用新标记跑 verify.sh。
+- 按 docs/UPGRADE.md：先停消费者（默认和家人 profile 都停，确认没有前台手动启动的 bridge.js）；用 sqlite3 .backup 备份 tasks.db，不要直接 cp（WAL 模式会备坏）；备份 bridge.js（带时间戳）；覆盖 gateway.py 前先把 venv 里原文件备份到同一备份目录，回滚时手动拷回，再 py_compile 加 muse-cli status 验证（rollback.sh 只恢复 bridge.js）；node --check 加 sha256sum 核对哈希；再跑 scripts/deploy.sh；启动后用新标记跑 verify.sh。
 - 回滚用 bash scripts/rollback.sh <profile>，只认本 profile 备份目录里的文件。
 
 7. 排错

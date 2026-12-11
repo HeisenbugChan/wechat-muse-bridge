@@ -1,5 +1,10 @@
 # 更新记录
 
+## 2026-12-11 — 部署分目录与 AI 部署提示词
+
+- 两版部署分目录保留：`deployments/direct/` 是当前生产（自有 VPS 直连，无隧道、无看门狗），`deployments/vm-tunnel/` 是 2026-11-20 的 VM 版留档；共享代码同步到生产版 `bridge/bridge.js`（11-30 版）与 `muse-cli/gateway.py` v2.3。
+- 新增 `docs/AI_DEPLOY_PROMPT.md`（两条部署路线、语音默认微信自带、看门狗 cron、升级回滚、排错、红线），`docs/DEPLOY.md` 加部署方式二选一。详细变更见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+
 ## 1.0.0 — 2026-10-12
 
 首次整理公开发布。公开仓库从脱敏后的源码建立独立历史，原私有开发历史保留。

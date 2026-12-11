@@ -33,7 +33,7 @@ profile 共用。muse-cli 使用当前服务用户的 Muse 登录信息；不要
 node "$REPO/scripts/qr-login.mjs" --profile default
 ```
 
-用准备使用此连接的微信扫码，按脚本结果填写 ilink_user_id。扫码者就是绑定用户，
+用准备使用此连接的微信扫码，按脚本结果填写 ilink_user_id。新建连接时 ilink_user_id 先填 `<...>` 或 `YOUR_...` 形式的占位符，不要自创 `PENDING_xxx` 之类的值——脚本只认 `YOUR_`、`REPLACE_`、`<` 开头当占位符，其他值会被当成已绑定用户，扫码对不上就拒绝保存。扫码者就是绑定用户，
 在微信的 ClawBot 对话中测试即可，不需要准备另一个“bot 微信”。凭据保存在此
 profile 的 state/weixin/。已有绑定不能被其他扫码者静默覆盖。
 

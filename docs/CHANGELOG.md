@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-11 — AI 部署提示词与文档更新
+
+- 新增 `docs/AI_DEPLOY_PROMPT.md`：给部署用的 AI 的提示词，先读 SKILL.md 再摸清机器、按 deployments/README.md 二选一（A 路线自有 VPS 直连、B 路线临时 VM + 看门狗必装、隧道选装）、语音默认微信自带、faster-whisper 选装、升级回滚与排错入口、红线；不写死具体机器，不写 cookie 导入提醒（muse-cli status 是兜底关口）。
+- `docs/DEPLOY.md` 加部署方式二选一、unit 从选定部署目录取、语音默认说明；`deployments/vm-tunnel/README.md` 补看门狗 cron 调度例子；README 同步公开库的“响应速度实测”一节，并删掉系统版本硬编码。
+- `ilink_user_id` 新建时只认 `<...>` / `YOUR_...` 占位符（qr-login.mjs 的规则，自创 `PENDING_xxx` 会被当成已绑定用户、扫码被拒，12-10 family2 实测）；新增 `tests/reply-fallback.test.mjs`（10-13，6 项全过，标记拆成独立气泡时的兜底）；`scripts/deploy.sh` 最后一行改指 `deployments/`，不再指根目录旧 unit；UPGRADE.md 与提示词补 gateway.py 覆盖前备份、回滚手动拷回（rollback.sh 只恢复 bridge.js）；提示词 A 路线补一句 直连版无巡检、401 熔断静默停机无人通知；FAQ 视频转写一节补默认微信自带转写。
+
 ## 2026-12-07 — 迁移到自有 VPS 直连；两版部署分目录保留
 
 背景：临时 VM 会被替换、`/etc` 会丢，靠隧道 + 看门狗续命；12-07 11:35–11:36 冷切换到自有 VPS后，桥以普通用户直连 muse.ai 跑，隧道和看门狗都不再需要。本次把两版部署分目录留在同一仓库（见 `deployments/README.md`）：`deployments/direct/` 是当前生产，`deployments/vm-tunnel/` 是 2026-11-20 的 VM 版留档；共享代码 `bridge/bridge.js` 与 `muse-cli/gateway.py` 仍在根目录，两版共用。

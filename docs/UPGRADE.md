@@ -17,6 +17,8 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 cp "$DIR/bridge.js" "$BACKUPS/bridge.js.backup-$STAMP"
 ```
 
+gateway.py 不在运行目录里，在 muse-cli 的 venv 的 site-packages/muse_cli/ 下，rollback.sh 不管它。覆盖前先把原文件拷到同一备份目录（路径从 config.json 的 muse_cli_path 推：venv 的 bin 上一级 lib 下的 site-packages/muse_cli/gateway.py）；回滚时手动拷回原位，再 `python3 -m py_compile` 检查、跑 `muse-cli status` 验证。
+
 数据库使用 SQLite 的一致性备份，避免只复制 WAL 模式的主文件。
 在已停止消费者、已安装 sqlite3 CLI 的环境执行：
 
