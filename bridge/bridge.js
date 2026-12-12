@@ -1658,19 +1658,32 @@ async function getHistoryRaw(limit, abortSignal, sessionId = config.weixin_sessi
   return parsed.chat_events ?? [];
 }
 async function getMaxSeq(abortSignal, sessionId = config.weixin_session_id) {
+  const retryDelays = [3000, 6000, 10000];
   let lastErr;
-  for (let i = 0; i < 3; i++) {
+  let wakeAttempted = false;
+  for (let i = 0; i <= retryDelays.length; i++) {
     if (abortSignal?.aborted) throw new Error("task total timeout");
     try {
       const events = await getHistoryRaw(5, abortSignal, sessionId);
       return events.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
     } catch (e) {
       if (abortSignal?.aborted) throw e;
+      if (typeof isAuthGatewayError === "function" && isAuthGatewayError(e)) throw e;
       lastErr = e;
-      await sleep(2000);
+      if (i >= retryDelays.length) break;
+      if (
+        !wakeAttempted &&
+        typeof isTransientGatewayError === "function" &&
+        isTransientGatewayError(e) &&
+        typeof tryWakeMuseVm === "function"
+      ) {
+        wakeAttempted = true;
+        await tryWakeMuseVm("baseline");
+      }
+      await sleep(retryDelays[i]);
     }
   }
-  throw new Error(`history baseline 查询失败(3次): ${lastErr?.message}`);
+  throw new Error(`history baseline 查询失败(${retryDelays.length + 1}次): ${lastErr?.message}`);
 }
 /**
  * 启动预热：首次调用 muse-cli，建立连接，避免首条真实消息承担冷启动延迟。
@@ -1706,7 +1719,7 @@ async function warmupMuse() {
 // ---------------------------------------------------------------------------
 const ARCHIVE_IDLE_DELAY_MS = 60000; // 终态后延迟归档（窗口合并）
 const ARCHIVE_WATCHDOG_IDLE_MS = 10 * 60000; // 巡检兜底的最短未归档时长
-const UNARCHIVE_RETRY_DELAYS_MS = [1500, 3000]; // 仅解归档瞬时 502/503/504 短退避重试
+const UNARCHIVE_RETRY_DELAYS_MS = [3000, 6000, 10000, 15000]; // 解归档遇休眠/502 退避重试（共 ~34s 唤醒窗口）
 let sessionArchivedAssumed = null; // null=未知，true/false=已确认的实际状态
 let sessionUnarchivedSince = null; // 最近一次确认进入未归档状态的时间
 let archiveOpChain = Promise.resolve(); // 串行化全部归档/解归档操作，防并发竞态
@@ -1721,6 +1734,15 @@ function isTransientGatewayError(err) {
 function isAuthGatewayError(err) {
   const msg = String(err?.stderr || err?.message || err || "");
   return /\b401\b|AuthError|cookies expired|unauthorized/i.test(msg);
+}
+
+async function tryWakeMuseVm(reason) {
+  try {
+    log("WARN", `Muse VM 疑似休眠，触发 wake 唤醒 (${reason})`);
+    await runMuseCli(["wake"], { timeout: 15000, maxBuffer: 1024 * 1024 });
+  } catch (we) {
+    log("WARN", `Muse VM wake 调用异常（忽略，继续退避重试）: ${redact(we.message)}`);
+  }
 }
 
 function queueArchiveOp(fn) {
@@ -1812,11 +1834,16 @@ async function ensureSessionUnarchived(taskId, sessionId = config.weixin_session
 
     try {
       const maxAttempts = 1 + UNARCHIVE_RETRY_DELAYS_MS.length;
+      let wakeAttempted = false;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           return await attemptOnce();
         } catch (e) {
           if (attempt < maxAttempts && isTransientGatewayError(e)) {
+            if (!wakeAttempted) {
+              wakeAttempted = true;
+              await tryWakeMuseVm(`unarchive task=${taskId ?? "-"}`);
+            }
             const delayMs = UNARCHIVE_RETRY_DELAYS_MS[attempt - 1];
             log(
               "WARN",
@@ -2586,6 +2613,80 @@ function stopSessionRotationScheduler() {
   }
 }
 
+/**
+ * 当 Muse 运行在远端云 VM 时，它写入任务目录的文件未必即时落到桥端 VPS 本地。
+ * 对经 isPathInTaskDir 校验的缺失文件，尝试通过 muse-cli raw fs.read 分块拉回本地。
+ */
+async function pullRemoteFileFromMuse(localPath, taskId, taskSignal) {
+  try {
+    if (typeof isPathInTaskDir === "function" && !isPathInTaskDir(localPath, taskId)) {
+      return false;
+    }
+    const resolvedLocal = path.resolve(localPath);
+    const homeDir = typeof os?.homedir === "function" ? os.homedir() : (process.env.HOME || "");
+    if (!homeDir) return false;
+    const relPath = path.relative(path.resolve(homeDir), resolvedLocal).replace(/\\/g, "/");
+    if (
+      !relPath ||
+      relPath.startsWith("/") ||
+      relPath === ".." ||
+      relPath.startsWith("../") ||
+      relPath.split("/").includes("..")
+    ) {
+      return false;
+    }
+
+    const chunkLen = 2 * 1024 * 1024;
+    const maxBytes = typeof MEDIA_MAX_BYTES === "number" ? MEDIA_MAX_BYTES : 20 * 1024 * 1024;
+    const maxChunks = Math.ceil(maxBytes / chunkLen) + 2;
+    const chunks = [];
+    let offset = 0;
+    let totalBytes = 0;
+
+    for (let i = 0; i < maxChunks; i++) {
+      if (taskSignal?.aborted) return false;
+      const out = await runMuseCli(
+        [
+          "raw",
+          "fs.read",
+          "--body",
+          JSON.stringify({ path: relPath, offset, len: chunkLen }),
+        ],
+        { timeout: 30000, maxBuffer: 8 * 1024 * 1024, signal: taskSignal },
+      );
+      const raw = String(out?.stdout ?? "").trim();
+      if (!raw.startsWith("{")) return false;
+      const parsed = JSON.parse(raw);
+      if (parsed?.ok === false) return false;
+      const res = parsed?.result ?? parsed;
+      if (!res || typeof res.data_base64 !== "string") return false;
+      const buf = Buffer.from(res.data_base64, "base64");
+      if (totalBytes + buf.length > maxBytes) {
+        log("WARN", `任务 ${taskId} 远端附件超过大小限制(${maxBytes}字节): ${path.basename(resolvedLocal)}`);
+        return false;
+      }
+      if (buf.length > 0) {
+        chunks.push(buf);
+        totalBytes += buf.length;
+        offset += buf.length;
+      }
+      if (res.eof === true || buf.length === 0) break;
+    }
+
+    if (totalBytes === 0) return false;
+    fs.mkdirSync(path.dirname(resolvedLocal), { recursive: true, mode: 0o700 });
+    const tmpPath = `${resolvedLocal}.pull.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, Buffer.concat(chunks), { mode: 0o600 });
+    try { fs.chmodSync(tmpPath, 0o600); } catch { /* best-effort */ }
+    fs.renameSync(tmpPath, resolvedLocal);
+    log("INFO", `任务 ${taskId} 已从 Muse 远端自动拉取缺失附件: ${path.basename(resolvedLocal)} (${totalBytes}字节)`);
+    return true;
+  } catch (e) {
+    log("WARN", `任务 ${taskId} 远端拉取附件失败: ${path.basename(String(localPath || ""))} - ${redact(e.message)}`);
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 任务执行（含总超时包装）
 // ---------------------------------------------------------------------------
@@ -2905,11 +3006,19 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
     .run(JSON.stringify(fileResults), Date.now(), id);
   recordFiles();
   {
-    const returnedFiles = extractReturnedFilePath(reply.text, id);
     const claimedFiles = [];
     for (const m of (reply.text ?? "").matchAll(/生成文件：([^\s"'<>\n]+)/g)) {
       if (m[1] && !claimedFiles.includes(m[1])) claimedFiles.push(m[1]);
     }
+    if (claimedFiles.length > 0 && typeof pullRemoteFileFromMuse === "function") {
+      for (const fp of claimedFiles) {
+        if (taskSignal.aborted) break;
+        if (!fs.existsSync(fp) && typeof isPathInTaskDir === "function" && isPathInTaskDir(fp, id)) {
+          await pullRemoteFileFromMuse(fp, id, taskSignal);
+        }
+      }
+    }
+    const returnedFiles = extractReturnedFilePath(reply.text, id);
     const returnedResolved = new Set(returnedFiles.map((p) => path.resolve(p)));
     const missingFiles = claimedFiles.filter((p) => !returnedResolved.has(path.resolve(p)));
     const hasBodyText = typeof cleanReplyForWechat === "function"

@@ -37,23 +37,33 @@ test('ensureSessionUnarchived retries transient 502/503/504, aborts 401, skips a
     return { scope, logs, sleeps };
   }
 
-  // Case A: 502 twice then succeeds on 3rd attempt
+  // Case A: 502 twice (wakes once) then succeeds on 3rd attempt
+  let getFails = 0;
   let calls = 0;
+  let wakes = 0;
   {
     const { scope, sleeps } = makeArchiveScope(async (args) => {
       calls++;
-      if (calls <= 2) throw new Error('gateway status=502 Bad Gateway');
+      if (args[0] === 'wake') {
+        wakes++;
+        return { stdout: JSON.stringify({ status: 200 }) };
+      }
+      if (getFails < 2) {
+        getFails++;
+        throw new Error('gateway status=502 Bad Gateway');
+      }
       if (args[0] === 'raw') return { stdout: JSON.stringify({ result: { archived: true } }) };
       return { stdout: JSON.stringify({ ok: true }) };
     });
     const ok = await scope.ensureSessionUnarchived('t1');
     assert.equal(ok, true);
-    assert.deepEqual(sleeps, [1500, 3000]);
-    assert.equal(calls, 4); // 502 (get), 502 (get), ok (get=archived:true), ok (session-unarchive)
+    assert.equal(wakes, 1);
+    assert.deepEqual(sleeps, [3000, 6000]);
+    assert.equal(calls, 5); // 502 (get), wake, 502 (get), ok (get=archived:true), ok (session-unarchive)
     // Second call inside active 60s window skips all muse-cli calls!
     const ok2 = await scope.ensureSessionUnarchived('t2');
     assert.equal(ok2, true);
-    assert.equal(calls, 4);
+    assert.equal(calls, 5);
   }
 
   // Case B: 401 fails immediately with 0 retries
