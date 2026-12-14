@@ -2,6 +2,7 @@
 """Stream a local file to the user Muse VM via muse-cli Gateway fs.write."""
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -159,39 +160,41 @@ def main() -> int:
         return 2
 
     deadline = time.monotonic() + args.timeout
-    cfg = load_config()
-    gw = _connect_with_wake(cfg, deadline)
     hasher = hashlib.sha256()
     total = 0
     chunks = 0
 
-    try:
-        with open(args.local, "rb") as fh:
-            while True:
-                buf = fh.read(chunk_bytes)
-                if not buf:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("muse-fs-push upload timed out")
-                is_first = (chunks == 0)
-                body = {
-                    "path": remote_path,
-                    "overwrite": is_first,
-                    "append": not is_first,
-                    "create_parent": is_first,
-                    "data_base64": base64.b64encode(buf).decode("ascii"),
-                }
-                raw = gw.request("fs.write", body=body, timeout=max(5.0, remaining))
-                if raw:
-                    resp = json.loads(raw)
-                    if resp.get("ok") is False:
-                        raise RuntimeError(f"fs.write failed: {resp}")
-                hasher.update(buf)
-                total += len(buf)
-                chunks += 1
-    finally:
-        gw.close()
+    # Redirect any stray prints from muse_cli / dependencies to stderr so stdout stays clean JSON.
+    with contextlib.redirect_stdout(sys.stderr):
+        cfg = load_config()
+        gw = _connect_with_wake(cfg, deadline)
+        try:
+            with open(args.local, "rb") as fh:
+                while True:
+                    buf = fh.read(chunk_bytes)
+                    if not buf:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("muse-fs-push upload timed out")
+                    is_first = (chunks == 0)
+                    body = {
+                        "path": remote_path,
+                        "overwrite": is_first,
+                        "append": not is_first,
+                        "create_parent": is_first,
+                        "data_base64": base64.b64encode(buf).decode("ascii"),
+                    }
+                    raw = gw.request("fs.write", body=body, timeout=max(5.0, remaining))
+                    if raw:
+                        resp = json.loads(raw)
+                        if resp.get("ok") is False:
+                            raise RuntimeError(f"fs.write failed: {resp}")
+                    hasher.update(buf)
+                    total += len(buf)
+                    chunks += 1
+        finally:
+            gw.close()
 
     print(json.dumps({
         "ok": True,
@@ -200,7 +203,7 @@ def main() -> int:
         "chunk_bytes": chunk_bytes,
         "sha256": hasher.hexdigest(),
         "remote_path": remote_path,
-    }))
+    }), flush=True)
     return 0
 
 

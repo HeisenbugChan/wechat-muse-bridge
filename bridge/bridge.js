@@ -2754,6 +2754,45 @@ async function pullRemoteFileFromMuse(localPath, taskId, taskSignal) {
   }
 }
 
+function resolveMusePythonBin() {
+  if (typeof config?.python_bin === "string" && config.python_bin.trim()) {
+    return config.python_bin.trim();
+  }
+  const dirs = [];
+  if (typeof config?.muse_cli_path === "string" && config.muse_cli_path.trim()) {
+    const rawDir = path.dirname(config.muse_cli_path);
+    dirs.push(rawDir);
+    try {
+      const realDir = path.dirname(fs.realpathSync(config.muse_cli_path));
+      if (realDir && !dirs.includes(realDir)) dirs.push(realDir);
+    } catch {
+      /* ignore realpath error */
+    }
+  }
+  for (const dir of dirs) {
+    for (const name of ["python", "python3"]) {
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return "python3";
+}
+
+function parseLastJsonLine(stdoutText) {
+  const lines = String(stdoutText ?? "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line.startsWith("{") || !line.endsWith("}")) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
+    } catch {
+      /* ignore non-JSON line */
+    }
+  }
+  return null;
+}
+
 /**
  * 将本地任务目录内的入站附件通过独立 Python 脚本分块上传至远端 Muse VM。
  */
@@ -2772,7 +2811,7 @@ async function pushLocalFileToMuse(localPath, taskId, taskSignal) {
     if (!fs.existsSync(MUSE_FS_PUSH_SCRIPT)) {
       return { ok: false, error: "缺少上传脚本 muse-fs-push.py" };
     }
-    const pythonBin = path.join(path.dirname(config.muse_cli_path), "python");
+    const pythonBin = resolveMusePythonBin();
     const pushArgs = [
       MUSE_FS_PUSH_SCRIPT,
       "--local", resolvedLocal,
@@ -2792,8 +2831,7 @@ async function pushLocalFileToMuse(localPath, taskId, taskSignal) {
       pushArgs,
       { timeout: 130000, maxBuffer: 1024 * 1024, signal: taskSignal },
     );
-    const raw = String(out?.stdout ?? "").trim();
-    const parsed = raw.startsWith("{") ? JSON.parse(raw) : null;
+    const parsed = parseLastJsonLine(out?.stdout);
     if (!parsed || parsed.ok !== true) {
       return { ok: false, error: "上传脚本返回异常结果" };
     }
