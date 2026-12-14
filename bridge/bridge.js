@@ -89,6 +89,11 @@ const MEDIA_DIR = path.join(BRIDGE_DIR, "media");
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // 20MB
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 120000; // 120 秒
 const MEDIA_TYPE_LABEL = { 2: "图片", 3: "语音", 4: "文件", 5: "视频" };
+const LOCAL_HOME_DIR = path.resolve(
+  typeof os?.homedir === "function" ? os.homedir() : (process.env.HOME || ""),
+);
+const MEDIA_REL_FROM_HOME = path.relative(LOCAL_HOME_DIR, path.resolve(MEDIA_DIR)).replace(/\\/g, "/");
+const MUSE_FS_PUSH_SCRIPT = path.join(BRIDGE_DIR, "muse-fs-push.py");
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -1166,7 +1171,7 @@ async function transcribeVoice(audioPath, wechatText, taskSignal) {
 /**
  * 构造给 Muse 的附件提示词。
  */
-function buildMediaPrompt(mediaFiles, userText, taskId, videoFrames = null, transcription = null, videoOverLimit = false) {
+function buildMediaPrompt(mediaFiles, userText, taskId, videoFrames = null, transcription = null, videoOverLimit = false, failedMediaNames = []) {
   const lines = ["[微信附件任务]"];
   
   // 语音且有服务端转写：专用规则，转写即用户输入，不列附件、不要求读文件
@@ -1202,14 +1207,17 @@ function buildMediaPrompt(mediaFiles, userText, taskId, videoFrames = null, tran
       lines.push("注意：以上为机器识别结果，可能有误。请称其为\"识别结果\"，不要称为\"音频原话\"；不要据此断言用户说错；对不确定的词、数字、人名请明确标注不确定，必要时请用户确认。不要编造模型调用、下载或复核过程。");
     }
   }
-  if (!isVoiceWithServerText) {
+  if (Array.isArray(failedMediaNames) && failedMediaNames.length > 0) {
+    lines.push(`注意：以下附件未能同步到你的运行环境，切勿猜测其内容，如有需要请提示用户重发：${failedMediaNames.join("、")}`);
+  }
+  if (!isVoiceWithServerText && (mediaFiles.length > 0 || (Array.isArray(videoFrames) && videoFrames.length > 0))) {
     lines.push("请使用你的文件读取工具直接读取上述文件，不要猜测内容。");
   }
   if (userText?.trim()) {
     lines.push(`用户文字：${userText.trim()}`);
   }
   lines.push("要求：基于文件实际内容回答。");
-  lines.push("若你修改了附件或生成了新文件（包括在原文件上修改后保存），必须保存到目录：" + path.join(MEDIA_DIR, taskId) + "（不要存到其他目录，否则文件无法送达微信），并在回复末尾、任务标记之前，单独一行写：生成文件：<文件的绝对路径>。");
+  lines.push("若你修改了附件或生成了新文件（包括在原文件上修改后保存），必须保存到目录：" + getRemoteTaskDir(taskId) + "（不要存到其他目录，否则文件无法送达微信），并在回复末尾、任务标记之前，单独一行写：生成文件：<文件的绝对路径>。");
   lines.push(`直接说明结果，不加机械引用头，不显示内部文件路径；末尾单独一行写：任务${taskId}回复完毕。`);
   return lines.join("\n");
 }
@@ -1218,28 +1226,97 @@ function buildMediaPrompt(mediaFiles, userText, taskId, videoFrames = null, tran
  * 验证路径在任务目录内（防路径遍历）。
  */
 function isPathInTaskDir(filePath, taskId) {
-  const taskDir = path.join(MEDIA_DIR, taskId);
+  const taskDir = path.join(MEDIA_DIR, String(taskId));
   const resolved = path.resolve(filePath);
   const resolvedDir = path.resolve(taskDir);
   return resolved === resolvedDir || resolved.startsWith(resolvedDir + path.sep);
 }
 
+function getRemoteHomeDir() {
+  return path.posix.resolve(String(config?.remote_home_dir || "/home/hatch"));
+}
+
+function getRemoteTaskDir(taskId) {
+  return path.posix.join(getRemoteHomeDir(), MEDIA_REL_FROM_HOME, String(taskId));
+}
+
+function getRemoteRelPathFromLocal(localPath) {
+  if (!LOCAL_HOME_DIR || LOCAL_HOME_DIR === "/") return null;
+  const resolvedLocal = path.resolve(localPath);
+  const relPath = path.relative(LOCAL_HOME_DIR, resolvedLocal).replace(/\\/g, "/");
+  if (
+    !relPath ||
+    relPath.startsWith("/") ||
+    relPath === ".." ||
+    relPath.startsWith("../") ||
+    relPath.split("/").includes("..")
+  ) {
+    return null;
+  }
+  return relPath;
+}
+
+function mapRemotePathToLocalTaskPath(filePath, taskId) {
+  if (!filePath || typeof filePath !== "string") return null;
+  if (isPathInTaskDir(filePath, taskId)) {
+    return path.resolve(filePath);
+  }
+  const remoteDir = getRemoteTaskDir(taskId);
+  const resolvedRemote = path.posix.resolve(filePath);
+  if (resolvedRemote === remoteDir || !resolvedRemote.startsWith(remoteDir + "/")) {
+    return null;
+  }
+  const rel = path.posix.relative(remoteDir, resolvedRemote);
+  if (!rel || rel === ".." || rel.startsWith("../") || rel.split("/").includes("..")) {
+    return null;
+  }
+  const mappedLocal = path.resolve(path.join(MEDIA_DIR, String(taskId), ...rel.split("/")));
+  return isPathInTaskDir(mappedLocal, taskId) ? mappedLocal : null;
+}
+
+function mapLocalTaskPathToRemote(localPath, taskId) {
+  if (!isPathInTaskDir(localPath, taskId)) return null;
+  const localTaskDir = path.resolve(path.join(MEDIA_DIR, String(taskId)));
+  const resolvedLocal = path.resolve(localPath);
+  const rel = path.relative(localTaskDir, resolvedLocal).replace(/\\/g, "/");
+  if (!rel || rel === ".." || rel.startsWith("../") || rel.split("/").includes("..")) {
+    return null;
+  }
+  return path.posix.join(getRemoteTaskDir(taskId), rel);
+}
+
+function extractMentionedTaskPaths(replyText, taskId) {
+  const prefixes = [getRemoteTaskDir(taskId), path.join(MEDIA_DIR, String(taskId))];
+  const rawMatches = [];
+  for (const prefix of prefixes) {
+    if (!prefix) continue;
+    let idx = 0;
+    while ((idx = replyText.indexOf(prefix, idx)) !== -1) {
+      let end = idx + prefix.length;
+      while (end < replyText.length && !/[\s"'<>\n]/.test(replyText[end])) end++;
+      const token = replyText.slice(idx, end);
+      if (mapRemotePathToLocalTaskPath(token, taskId) && !rawMatches.includes(token)) {
+        rawMatches.push(token);
+      }
+      idx = end;
+    }
+  }
+  return rawMatches;
+}
+
 /**
  * 从 Muse 回复中提取文件路径（若 Muse 生成/修改了文件）。
- * 查找回复中提及的任务目录内文件路径。
+ * 兼容本地任务目录与远端 Muse VM 任务目录，统一映射并校验到本地存在的文件路径。
  */
 function extractReturnedFilePath(replyText, taskId) {
-  const taskDir = path.join(MEDIA_DIR, taskId);
   const matches = [];
-  let idx = 0;
-  while ((idx = replyText.indexOf(taskDir, idx)) !== -1) {
-    let end = idx + taskDir.length;
-    while (end < replyText.length && !/[\s"'<>\n]/.test(replyText[end])) end++;
-    const p = replyText.slice(idx, end);
-    if (fs.existsSync(p) && isPathInTaskDir(p, taskId)) {
-      matches.push(p);
+  const seen = new Set();
+  for (const token of extractMentionedTaskPaths(replyText, taskId)) {
+    const localPath = mapRemotePathToLocalTaskPath(token, taskId);
+    if (localPath && fs.existsSync(localPath) && isPathInTaskDir(localPath, taskId) && !seen.has(localPath)) {
+      seen.add(localPath);
+      matches.push(localPath);
     }
-    idx = end;
   }
   return matches;
 }
@@ -1568,7 +1645,7 @@ function seedDedup(account) {
 // ---------------------------------------------------------------------------
 function buildMuseText(userText, taskId) {
   const marker = markerFor(taskId);
-  const taskDir = path.join(MEDIA_DIR, taskId);
+  const taskDir = getRemoteTaskDir(taskId);
   return (
     `[微信任务] 你是用户的微信助手。请直接处理下面的用户消息并给出最终回复。\n` +
     `要求：\n` +
@@ -2198,7 +2275,7 @@ function deliveryOutcome(textResult, files) {
 async function sendReply(account, row, taskSignal, fileResults = []) {
   // 展示层清理：移除内部路径和协议标记（附件已单独发送，不丢失）
   // P2：传入已核实的附件路径，仅清理这些精确路径，不误删 URL
-  const knownPaths = extractReturnedFilePath(row.reply_text ?? "", row.message_id);
+  const knownPaths = extractMentionedTaskPaths(row.reply_text ?? "", row.message_id);
   let outputFormat = null;
   if (typeof getUserPrefs === "function") {
     try {
@@ -2623,18 +2700,8 @@ async function pullRemoteFileFromMuse(localPath, taskId, taskSignal) {
       return false;
     }
     const resolvedLocal = path.resolve(localPath);
-    const homeDir = typeof os?.homedir === "function" ? os.homedir() : (process.env.HOME || "");
-    if (!homeDir) return false;
-    const relPath = path.relative(path.resolve(homeDir), resolvedLocal).replace(/\\/g, "/");
-    if (
-      !relPath ||
-      relPath.startsWith("/") ||
-      relPath === ".." ||
-      relPath.startsWith("../") ||
-      relPath.split("/").includes("..")
-    ) {
-      return false;
-    }
+    const relPath = getRemoteRelPathFromLocal(resolvedLocal);
+    if (!relPath) return false;
 
     const chunkLen = 2 * 1024 * 1024;
     const maxBytes = typeof MEDIA_MAX_BYTES === "number" ? MEDIA_MAX_BYTES : 20 * 1024 * 1024;
@@ -2684,6 +2751,58 @@ async function pullRemoteFileFromMuse(localPath, taskId, taskSignal) {
   } catch (e) {
     log("WARN", `任务 ${taskId} 远端拉取附件失败: ${path.basename(String(localPath || ""))} - ${redact(e.message)}`);
     return false;
+  }
+}
+
+/**
+ * 将本地任务目录内的入站附件通过独立 Python 脚本分块上传至远端 Muse VM。
+ */
+async function pushLocalFileToMuse(localPath, taskId, taskSignal) {
+  const fileName = path.basename(String(localPath || "")) || "附件";
+  try {
+    if (!isPathInTaskDir(localPath, taskId)) {
+      return { ok: false, error: "路径不在任务目录内" };
+    }
+    const resolvedLocal = path.resolve(localPath);
+    const relPath = getRemoteRelPathFromLocal(resolvedLocal);
+    const remotePath = mapLocalTaskPathToRemote(resolvedLocal, taskId);
+    if (!relPath || !remotePath) {
+      return { ok: false, error: "无法映射远端路径" };
+    }
+    if (!fs.existsSync(MUSE_FS_PUSH_SCRIPT)) {
+      return { ok: false, error: "缺少上传脚本 muse-fs-push.py" };
+    }
+    const pythonBin = path.join(path.dirname(config.muse_cli_path), "python");
+    const pushArgs = [
+      MUSE_FS_PUSH_SCRIPT,
+      "--local", resolvedLocal,
+      "--remote", relPath,
+      "--max-bytes", String(MEDIA_MAX_BYTES),
+      "--timeout", "120",
+    ];
+    const chunkOverrideRaw = config?.muse_push_chunk_bytes ?? process.env.MUSE_FS_PUSH_CHUNK_BYTES;
+    if (chunkOverrideRaw !== undefined && chunkOverrideRaw !== null && String(chunkOverrideRaw).trim() !== "") {
+      const parsedChunk = Number(chunkOverrideRaw);
+      if (Number.isInteger(parsedChunk) && parsedChunk > 0) {
+        pushArgs.push("--chunk-bytes", String(parsedChunk));
+      }
+    }
+    const out = await execFileAsync(
+      pythonBin,
+      pushArgs,
+      { timeout: 130000, maxBuffer: 1024 * 1024, signal: taskSignal },
+    );
+    const raw = String(out?.stdout ?? "").trim();
+    const parsed = raw.startsWith("{") ? JSON.parse(raw) : null;
+    if (!parsed || parsed.ok !== true) {
+      return { ok: false, error: "上传脚本返回异常结果" };
+    }
+    log("INFO", `任务 ${taskId} 已同步入站附件到 Muse 远端: ${fileName} (${parsed.bytes}字节, ${parsed.chunks}块)`);
+    return { ok: true, remotePath };
+  } catch (e) {
+    const errMsg = redact(e.stderr || e.message || String(e)).slice(0, 240);
+    log("WARN", `任务 ${taskId} 同步入站附件到 Muse 失败: ${fileName} - ${errMsg}`);
+    return { ok: false, error: errMsg };
   }
 }
 
@@ -2833,8 +2952,60 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
           return;
         }
       }
-      musePrompt = buildMediaPrompt(mediaFiles, text, id, videoFrames, transcription, videoOverLimit);
-      log("INFO", `任务 ${id} 使用媒体提示词 (${mediaFiles.length} 个附件)`);
+      const isVoiceWithServerText = transcription?.source === "wechat" && mediaFiles.length === 1 && mediaFiles[0].type === 3;
+      const syncedMediaFiles = [];
+      let syncedVideoFrames = videoFrames ? [] : null;
+      const failedMediaNames = [];
+      if (!isVoiceWithServerText) {
+        for (const mf of mediaFiles) {
+          if (taskSignal.aborted) return;
+          if (mf.type === 5 && Array.isArray(videoFrames) && videoFrames.length > 0 && mf.size > MEDIA_MAX_BYTES) {
+            continue;
+          }
+          const pushRes = await pushLocalFileToMuse(mf.path, id, taskSignal);
+          if (pushRes.ok) {
+            syncedMediaFiles.push({ ...mf, path: pushRes.remotePath });
+          } else {
+            failedMediaNames.push(mf.fileName || path.basename(mf.path));
+          }
+        }
+        if (Array.isArray(videoFrames) && videoFrames.length > 0) {
+          for (const vf of videoFrames) {
+            if (taskSignal.aborted) return;
+            const pushRes = await pushLocalFileToMuse(vf.path, id, taskSignal);
+            if (pushRes.ok) {
+              syncedVideoFrames.push({ ...vf, path: pushRes.remotePath });
+            } else {
+              failedMediaNames.push(path.basename(vf.path));
+            }
+          }
+        }
+        if (
+          failedMediaNames.length > 0 &&
+          syncedMediaFiles.length === 0 &&
+          (!syncedVideoFrames || syncedVideoFrames.length === 0) &&
+          !text?.trim() &&
+          !transcription
+        ) {
+          const syncErr = `附件同步到 Muse 失败(${failedMediaNames.join("、")})`;
+          log("ERROR", `任务 ${id} ${syncErr}`);
+          try {
+            await sendNotice(
+              account,
+              { ...row, client_id: `wechat-muse:${id}` },
+              `附件（${failedMediaNames.join("、")}）同步到 Muse 失败，未能处理，请稍后重试。`,
+            );
+          } catch (ne) {
+            log("WARN", `任务 ${id} 失败通知发送失败: ${ne.message}`);
+          }
+          setFailed(id, syncErr);
+          return;
+        }
+      } else {
+        syncedMediaFiles.push(...mediaFiles);
+      }
+      musePrompt = buildMediaPrompt(syncedMediaFiles, text, id, syncedVideoFrames, transcription, videoOverLimit, failedMediaNames);
+      log("INFO", `任务 ${id} 使用媒体提示词 (已同步=${syncedMediaFiles.length}个, 失败=${failedMediaNames.length}个)`);
     } catch (e) {
       if (taskSignal.aborted) return;
       const errMsg = `附件处理失败：${e.message}。请稍后重试或发送文字消息。`;
@@ -3013,16 +3184,21 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
     if (claimedFiles.length > 0 && typeof pullRemoteFileFromMuse === "function") {
       for (const fp of claimedFiles) {
         if (taskSignal.aborted) break;
-        if (!fs.existsSync(fp) && typeof isPathInTaskDir === "function" && isPathInTaskDir(fp, id)) {
-          await pullRemoteFileFromMuse(fp, id, taskSignal);
+        const localFp = mapRemotePathToLocalTaskPath(fp, id);
+        if (localFp && !fs.existsSync(localFp) && typeof isPathInTaskDir === "function" && isPathInTaskDir(localFp, id)) {
+          await pullRemoteFileFromMuse(localFp, id, taskSignal);
         }
       }
     }
     const returnedFiles = extractReturnedFilePath(reply.text, id);
     const returnedResolved = new Set(returnedFiles.map((p) => path.resolve(p)));
-    const missingFiles = claimedFiles.filter((p) => !returnedResolved.has(path.resolve(p)));
+    const missingFiles = claimedFiles.filter((p) => {
+      const localFp = mapRemotePathToLocalTaskPath(p, id);
+      return !localFp || !returnedResolved.has(path.resolve(localFp));
+    });
+    const mentionedPaths = extractMentionedTaskPaths(reply.text, id);
     const hasBodyText = typeof cleanReplyForWechat === "function"
-      ? Boolean(cleanReplyForWechat(reply.text, id, returnedFiles))
+      ? Boolean(cleanReplyForWechat(reply.text, id, mentionedPaths))
       : false;
     const mediaCaption = hasBodyText ? "" : "文件已生成。";
     if (returnedFiles.length > 0) {

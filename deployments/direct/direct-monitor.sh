@@ -41,7 +41,7 @@ send_tg() {
 profile_unit() {
   local p="$1"
   if [[ "$p" == "default" ]]; then
-    echo "wechat-muse-bridge.service"
+    echo "${DEFAULT_UNIT_NAME:-wechat-muse-bridge.service}"
   else
     echo "wechat-muse-bridge-${p}.service"
   fi
