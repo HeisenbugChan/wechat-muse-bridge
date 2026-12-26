@@ -25,6 +25,11 @@
 - 补齐视频清晰人声在微信端的完整端到端验收记录（留待后续补测）。
 - 根据长期使用统计评估是否调整默认 Muse 单次调用超时与任务总超时配置。
 
+### v1.4.0 — 零唤醒认证保活、401 熔断自愈、4 层巡检与远端入站同步（已发布）
+
+- **空闲期零唤醒认证保活与自愈**：`muse-cli/gateway.py` 与 `bridge/muse-auth-keepalive.py` 通过 `POST /api/auth/check` 实现跨进程协同保活（0 VM 唤醒、默认 12h 节流、`auth-health.json` 脱敏可观测、401 熔断不空刷、替换 `cookies.txt` 自动恢复、跨进程轮换竞态磁盘重载重试）。
+- **4 层纵深巡检与用户体验闭环**：`deployments/direct/direct-monitor.sh` 升级覆盖 systemd 存活、HTTP-only 保活、Muse 401 告警/恢复与微信 `errcode=-14` 告警/恢复；`bridge/bridge.js` 补齐所有前置失败路径的用户明确反馈（消除静默黑洞）、修复 `waitForReply` 401 快速失败与定时器泄漏、修复多 profile 标签识别，并整合远端入站附件 512KB 分块同步（`bridge/muse-fs-push.py`）。
+
 ## 明确不做（Non-Goals）
 
 为保持项目边界清晰、代码可长期单人维护，以下方向明确不在计划内：

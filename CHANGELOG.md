@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.4.0 — 2026-12-26
+
+零唤醒认证保活、401 熔断自愈、4 层巡检告警、用户可见失败反馈与远端入站附件分块同步。
+
+- **HTTP-only 零唤醒认证保活与 401 熔断自愈**：`muse-cli/gateway.py` 新增 `keepalive_auth()` 与脱敏状态文件 `auth-health.json`（权限 `600`，零明文 Cookie），通过 `POST /api/auth/check` 直接维持滑动会话轮换，完全不建立 WebSocket、不唤醒休眠云端 VM；多桥共享同一份 `cookies.txt` 时经独立锁 `auth-keepalive.lock` 与 `min_interval`（默认 12h）协同节流；遇 `401` 立即熔断（0 空刷请求），重新写入新 `cookies.txt` 后自动清缓存、解除熔断并验活恢复（免重启服务）；修复多进程并发轮换竞态，旧 Cookie 触发 `AuthError` 时自动重读磁盘新 Cookie 重试且不污染新 Cookie 健康状态。
+- **专用保活辅助脚本与内置保活调度**：新增 `bridge/muse-auth-keepalive.py`（支持 `--min-interval`、`--force`、`--status` 与清晰退出码）；`bridge/bridge.js` 新增内置协同认证保活调度器（默认每小时检查、12h 协同保活），同步更新 `scripts/deploy.sh` 与 `bridge/config.example.json`。
+- **4 层直连巡检告警（终结“服务 active 但早已 401/掉线”盲区）**：升级 `deployments/direct/direct-monitor.sh`（严格保持纯只读，绝不自动重启服务），覆盖：① `systemd is-active` 存活（支持 `DEFAULT_UNIT_NAME`）；② 12h 零唤醒 HTTP-only 认证保活；③ 服务 `active` 状态下发现 Muse `401` 仍可在 5 分钟内发 Telegram 告警，换 Cookie 后自动发恢复通知；④ 读取 `bridge.js` 写入的 `state/wechat-health.json`，微信会话 `errcode=-14` 过期同样 5 分钟内告警并支持恢复通知。
+- **消除任务失败“已读不回”黑洞与底层修复**：`bridge/bridge.js` 在 `ensureSessionUnarchived`、`getMaxSeq`、`muse-cli send` 与 `waitForReply` 失败时均向用户发送明确提示（区分 401 登录过期与瞬时故障，不再静默返回）；`waitForReply` 遇 401 立即中止且修复每轮轮询遗留 180s `setTimeout` 的定时器泄漏；修复 `PROFILE` 识别将 `family2` 误记为 `family` 的问题；合并远端入站附件路径映射与 `bridge/muse-fs-push.py` 512KB 分块上传能力并补齐全部测试兼容守卫。
+- **全量测试补齐**：新增 `tests/test_gateway_keepalive.py` 与 `tests/v140-resilience.test.mjs`，9 项 Python 单测 + 86 项 Node 测试与隐私守卫全部通过。
+
 ## 1.3.1 — 2026-12-12
 
 Muse 云端 VM 休眠冷唤醒自愈与跨机器缺失附件自动拉取。
