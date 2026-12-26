@@ -5,7 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
-const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'logs', 'media', 'state']);
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'logs', 'media', 'state', '__pycache__']);
 const SKIP_FILES = new Set([
   'bridge/package-lock.json',
   'tests/privacy-guard.test.mjs',

@@ -53,6 +53,12 @@ npm run build
 "${NODE_BIN:-node}" --check "$ROOT/bridge/bridge.js"
 if [[ "$(pwd -P)" != "$TARGET" ]]; then
   cp bridge.js package.json package-lock.json tsconfig.vendor.json "$TARGET/"
+  for helper in muse-fs-push.py muse-auth-keepalive.py; do
+    if [[ -f "$helper" ]]; then
+      cp "$helper" "$TARGET/"
+      chmod 700 "$TARGET/$helper"
+    fi
+  done
   mkdir -p "$TARGET/vendor" "$TARGET/dist"
   cp -a vendor/. "$TARGET/vendor/"
   cp -a dist/. "$TARGET/dist/"

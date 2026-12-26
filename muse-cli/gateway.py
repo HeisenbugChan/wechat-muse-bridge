@@ -136,6 +136,17 @@ def _auth_cache_path():
     return os.path.join(os.path.dirname(_cookies_file_path()), "auth-cache.json")
 
 
+def _auth_health_path():
+    override = os.environ.get("MUSE_CLI_AUTH_HEALTH_FILE")
+    if override:
+        return override
+    return os.path.join(os.path.dirname(_cookies_file_path()), "auth-health.json")
+
+
+def _auth_keepalive_lock_path():
+    return os.path.join(os.path.dirname(_cookies_file_path()), "auth-keepalive.lock")
+
+
 def _cookies_fingerprint(cookies):
     return hashlib.sha256(str(cookies or "").encode("utf-8", "ignore")).hexdigest()
 
@@ -600,12 +611,160 @@ def _persist_rotated_cookie(response, current_cookies, endpoint="unknown"):
         lock_fh.close()
 
 
+def _read_auth_health_locked():
+    path = _auth_health_path()
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _write_auth_health_locked(data):
+    path = _auth_health_path()
+    directory = os.path.dirname(path) or "."
+    tmp_path = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".auth-health-", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except Exception:  # noqa: BLE001 - health telemetry must never break auth
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def read_auth_health():
+    """Read structured secret-free auth health state (mode 600)."""
+    lock_path = _cookies_file_path() + ".lock"
+    try:
+        os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+        with open(lock_path, "a+") as lock_fh:
+            if not _acquire_cookies_lock(lock_fh, 2):
+                return _read_auth_health_locked()
+            try:
+                return _read_auth_health_locked()
+            finally:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _record_auth_ok(endpoint="api/auth/check", rotated=False, is_keepalive=False):
+    path = _cookies_file_path()
+    lock_path = path + ".lock"
+    now = time.time()
+    try:
+        os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+        with open(lock_path, "a+") as lock_fh:
+            if not _acquire_cookies_lock(lock_fh, 2):
+                return
+            try:
+                prev = _read_auth_health_locked()
+                _, disk_fp = Gateway._disk_cookies_snapshot()
+                prev_fp = prev.get("cookies_sha256")
+                cookie_import_ts = prev.get("cookie_import_ts")
+                if not cookie_import_ts or (not rotated and disk_fp and prev_fp and disk_fp != prev_fp):
+                    cookie_import_ts = now
+                state = {
+                    **prev,
+                    "status": "ok",
+                    "cookies_sha256": disk_fp or prev_fp,
+                    "cookie_import_ts": cookie_import_ts,
+                    "last_auth_ok_ts": now,
+                    "last_endpoint": endpoint,
+                    "last_caller": _rotation_caller(),
+                    "consecutive_401": 0,
+                    "failed_cookies_sha256": None,
+                    "last_error": None,
+                    "updated_at": now,
+                }
+                if rotated:
+                    state["last_rotation_ts"] = now
+                if is_keepalive:
+                    state["last_keepalive_ts"] = now
+                _write_auth_health_locked(state)
+            finally:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _record_auth_failure(attempted_cookies, status_code, endpoint, detail="", is_keepalive=False):
+    path = _cookies_file_path()
+    lock_path = path + ".lock"
+    now = time.time()
+    attempted_fp = _cookies_fingerprint(attempted_cookies) if attempted_cookies else None
+    try:
+        os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+        with open(lock_path, "a+") as lock_fh:
+            if not _acquire_cookies_lock(lock_fh, 2):
+                return
+            try:
+                _, disk_fp = Gateway._disk_cookies_snapshot()
+                # Race guard: if another process already rotated or refreshed cookies.txt
+                # on disk, do not poison auth-health.json for the newer cookie.
+                if disk_fp and attempted_fp and disk_fp != attempted_fp:
+                    return
+                prev = _read_auth_health_locked()
+                fp = disk_fp or attempted_fp
+                if status_code == 401:
+                    prev_401 = int(prev.get("consecutive_401", 0)) if prev.get("failed_cookies_sha256") == fp else 0
+                    state = {
+                        **prev,
+                        "status": "auth_expired",
+                        "cookies_sha256": fp,
+                        "failed_cookies_sha256": fp,
+                        "last_401_ts": now,
+                        "consecutive_401": prev_401 + 1,
+                        "last_endpoint": endpoint,
+                        "last_caller": _rotation_caller(),
+                        "last_error": str(detail or f"{endpoint} -> 401")[:200],
+                        "updated_at": now,
+                    }
+                    if is_keepalive:
+                        state["last_keepalive_ts"] = now
+                else:
+                    state = {
+                        **prev,
+                        "last_transient_error_ts": now,
+                        "last_transient_error": str(detail or f"{endpoint} -> {status_code}")[:200],
+                        "last_endpoint": endpoint,
+                        "last_caller": _rotation_caller(),
+                        "updated_at": now,
+                    }
+                    if is_keepalive:
+                        state["last_keepalive_ts"] = now
+                _write_auth_health_locked(state)
+            finally:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def fetch_access_token(cookies):
     r = rq.post("https://muse.ai/api/auth/check", headers=_hatch_headers(cookies),
                 data=b"", impersonate="chrome", timeout=20)
     if r.status_code != 200:
+        _record_auth_failure(cookies, r.status_code, "api/auth/check",
+                             f"auth/check -> {r.status_code}")
+        if r.status_code == 401:
+            _clear_auth_cache()
         raise AuthError(f"auth/check -> {r.status_code} {r.text[:120]} (cookies expired? re-export)")
-    _persist_rotated_cookie(r, cookies, endpoint="api/auth/check")
+    rotated = _persist_rotated_cookie(r, cookies, endpoint="api/auth/check")
+    _record_auth_ok(endpoint="api/auth/check", rotated=rotated)
     return r.json()["access_token"]
 
 
@@ -617,6 +776,9 @@ def fetch_hatch_token(cookies, access_token, vm_id):
         impersonate="chrome", timeout=20,
     )
     if r.status_code != 200:
+        if r.status_code == 401:
+            _record_auth_failure(cookies, 401, "api/hatch/token", "hatch/token -> 401")
+            _clear_auth_cache()
         raise AuthError(f"hatch/token -> {r.status_code} {r.text[:160]}")
     _persist_rotated_cookie(r, cookies, endpoint="api/hatch/token")
     return r.json()["token"]
@@ -624,7 +786,8 @@ def fetch_hatch_token(cookies, access_token, vm_id):
 
 def load_cookies(path):
     """Accept a curl-style 'a=b; c=d' file or {"cookies": {...}} JSON."""
-    raw = open(path).read().strip()
+    with open(path, encoding="utf-8") as fh:
+        raw = fh.read().strip()
     if raw.startswith("{"):
         try:
             d = json.loads(raw)
@@ -657,6 +820,9 @@ def fetch_session_info(cookies):
     r = rq.get("https://muse.ai/api/session", headers=_hatch_headers(cookies),
                impersonate="chrome", timeout=20)
     if r.status_code != 200:
+        if r.status_code == 401:
+            _record_auth_failure(cookies, 401, "api/session", "api/session -> 401")
+            _clear_auth_cache()
         raise AuthError(f"api/session -> {r.status_code} (cookies expired? re-export)")
     _persist_rotated_cookie(r, cookies, endpoint="api/session")
     try:
@@ -672,18 +838,165 @@ def fetch_session_info(cookies):
     return info
 
 
+def keepalive_auth(min_interval_s=43200, force=False, cookies_file=None):
+    """Lightweight HTTP-only auth keepalive via POST /api/auth/check.
+
+    - Never opens a WebSocket and never wakes a sleeping Muse VM.
+    - Cross-process serialized via auth-keepalive.lock (separate from cookies.txt.lock).
+    - Cooperatively throttled across sibling bridges sharing one cookies.txt: if any
+      process succeeded on api/auth/check within min_interval_s, returns skipped=True.
+    - 401 circuit breaker: once a cookie fingerprint fails with 401, subsequent calls
+      fail fast locally with 0 HTTP requests until cookies.txt changes (auto-recovery)
+      or force=True is requested.
+    """
+    path = cookies_file or _cookies_file_path()
+    if not path or not os.path.exists(path):
+        return {
+            "ok": False,
+            "status": "missing_cookies",
+            "circuit_open": False,
+            "skipped": True,
+            "error": "cookies file not found",
+        }
+    lock_path = _auth_keepalive_lock_path()
+    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+    with open(lock_path, "a+") as ka_lock:
+        if not _acquire_cookies_lock(ka_lock, 10):
+            return {
+                "ok": True,
+                "status": "busy",
+                "circuit_open": False,
+                "skipped": True,
+                "error": "keepalive lock busy",
+            }
+        try:
+            cookies = load_cookies(path)
+            disk_fp = _cookies_fingerprint(cookies)
+            health = read_auth_health()
+            now = time.time()
+
+            was_expired = health.get("status") == "auth_expired"
+            failed_fp = health.get("failed_cookies_sha256")
+            cookie_changed = bool(failed_fp and disk_fp != failed_fp)
+
+            if was_expired and not cookie_changed and not force:
+                return {
+                    "ok": False,
+                    "status": "auth_expired",
+                    "circuit_open": True,
+                    "skipped": True,
+                    "last_401_ts": health.get("last_401_ts"),
+                    "last_auth_ok_ts": health.get("last_auth_ok_ts"),
+                    "consecutive_401": health.get("consecutive_401", 1),
+                }
+
+            if cookie_changed:
+                _clear_auth_cache()
+
+            if (
+                not force
+                and not cookie_changed
+                and not was_expired
+                and health.get("status") == "ok"
+                and health.get("cookies_sha256") == disk_fp
+            ):
+                last_ok = float(health.get("last_auth_ok_ts") or 0)
+                age_s = now - last_ok
+                if 0 <= age_s < max(0, float(min_interval_s)):
+                    return {
+                        "ok": True,
+                        "status": "ok",
+                        "circuit_open": False,
+                        "skipped": True,
+                        "age_s": round(age_s, 1),
+                        "min_interval_s": min_interval_s,
+                        "last_auth_ok_ts": last_ok,
+                        "last_rotation_ts": health.get("last_rotation_ts"),
+                        "cookie_import_ts": health.get("cookie_import_ts"),
+                    }
+
+            try:
+                r = rq.post(
+                    "https://muse.ai/api/auth/check",
+                    headers=_hatch_headers(cookies),
+                    data=b"",
+                    impersonate="chrome",
+                    timeout=20,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_auth_failure(cookies, 0, "api/auth/check", str(exc), is_keepalive=True)
+                return {
+                    "ok": False,
+                    "status": "transient_error",
+                    "circuit_open": False,
+                    "skipped": False,
+                    "error": str(exc)[:200],
+                    "ts": time.time(),
+                }
+
+            if r.status_code == 200:
+                rotated = _persist_rotated_cookie(r, cookies, endpoint="api/auth/check")
+                _record_auth_ok(endpoint="api/auth/check", rotated=rotated, is_keepalive=True)
+                updated = read_auth_health()
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "circuit_open": False,
+                    "skipped": False,
+                    "rotated": rotated,
+                    "recovered": bool(was_expired),
+                    "last_auth_ok_ts": updated.get("last_auth_ok_ts"),
+                    "last_rotation_ts": updated.get("last_rotation_ts"),
+                    "cookie_import_ts": updated.get("cookie_import_ts"),
+                    "ts": time.time(),
+                }
+
+            if r.status_code == 401:
+                _record_auth_failure(
+                    cookies, 401, "api/auth/check",
+                    f"auth/check -> 401", is_keepalive=True,
+                )
+                _clear_auth_cache()
+                return {
+                    "ok": False,
+                    "status": "auth_expired",
+                    "circuit_open": True,
+                    "skipped": False,
+                    "http_status": 401,
+                    "error": "auth/check -> 401",
+                    "ts": time.time(),
+                }
+
+            _record_auth_failure(
+                cookies, r.status_code, "api/auth/check",
+                f"auth/check -> {r.status_code}", is_keepalive=True,
+            )
+            return {
+                "ok": False,
+                "status": "transient_error",
+                "circuit_open": False,
+                "skipped": False,
+                "http_status": r.status_code,
+                "error": f"auth/check -> {r.status_code}",
+                "ts": time.time(),
+            }
+        finally:
+            fcntl.flock(ka_lock, fcntl.LOCK_UN)
+
+
 class Gateway:
     """One authenticated connection to the personal VM gateway."""
 
     def __init__(self, cookies, vm_id=None, access_token=None, hatch_token=None):
         self.ws = None
         self._used_auth_cache = False
+        initial_fp = _cookies_fingerprint(cookies)
         try:
             self._connect_with_options(
                 cookies, vm_id=vm_id, access_token=access_token,
                 hatch_token=hatch_token, use_cache=True)
         except Exception as exc:
-            if not self._should_retry_uncached(exc):
+            if not self._should_retry_uncached(exc, initial_fp=initial_fp):
                 raise
             _clear_auth_cache()
             self.close()
@@ -716,13 +1029,20 @@ class Gateway:
             return disk_cookies, disk_after_fp
         return active_cookies, active_fp
 
-    def _should_retry_uncached(self, exc):
-        if not self._used_auth_cache:
-            return False
-        if isinstance(exc, (AuthError, GatewayError)):
-            return True
-        msg = str(exc)
-        return any(code in msg for code in ("401", "404", "502"))
+    def _should_retry_uncached(self, exc, initial_fp=None):
+        if self._used_auth_cache:
+            if isinstance(exc, (AuthError, GatewayError)):
+                return True
+            msg = str(exc)
+            if any(code in msg for code in ("401", "404", "502")):
+                return True
+        # Cross-process rotation race: if another process rotated cookies.txt on disk
+        # after our process loaded cookies, reload from disk and retry once.
+        if initial_fp and isinstance(exc, AuthError):
+            _, disk_fp = self._disk_cookies_snapshot()
+            if disk_fp and disk_fp != initial_fp:
+                return True
+        return False
 
     def _connect_with_options(self, cookies, vm_id=None, access_token=None, hatch_token=None, use_cache=True):
         self._used_auth_cache = False

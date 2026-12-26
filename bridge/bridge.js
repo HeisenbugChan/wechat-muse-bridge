@@ -29,13 +29,17 @@ const LOG_DIR = path.join(BRIDGE_DIR, "logs");
 const LOG_PATH = path.join(LOG_DIR, "bridge.log");
 const STATE_DIR = path.join(BRIDGE_DIR, "state");
 const MEMORY_CARD_PATH = path.join(STATE_DIR, "memory-card.md");
-const PROFILE = BRIDGE_DIR.includes("/profiles/family") ? "family" : "main";
+const WECHAT_HEALTH_PATH = path.join(STATE_DIR, "wechat-health.json");
 function getProfileLabel() {
   const normalized = BRIDGE_DIR.replace(/\\/g, "/");
   const m = normalized.match(/\/profiles\/([^/]+)\/?$/);
   const raw = m ? m[1] : "default";
   return raw.replace(/[^a-zA-Z0-9_-]/g, "") || "default";
 }
+const PROFILE = (() => {
+  const lbl = getProfileLabel();
+  return lbl === "default" ? "main" : lbl;
+})();
 const OLD_BRIDGE_STATE = path.join(
   os.homedir(),
   "workspace",
@@ -94,6 +98,7 @@ const LOCAL_HOME_DIR = path.resolve(
 );
 const MEDIA_REL_FROM_HOME = path.relative(LOCAL_HOME_DIR, path.resolve(MEDIA_DIR)).replace(/\\/g, "/");
 const MUSE_FS_PUSH_SCRIPT = path.join(BRIDGE_DIR, "muse-fs-push.py");
+const MUSE_AUTH_KEEPALIVE_SCRIPT = path.join(BRIDGE_DIR, "muse-auth-keepalive.py");
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -128,6 +133,9 @@ function loadConfig() {
     rotate_extract_timeout_ms: 90000, // 记忆卡提炼/注入单步超时（90s）
     history_limit: 50,
     history_call_timeout_ms: 15000, // 单次 history 调用超时 15 秒，可取消
+    auth_keepalive_enabled: true, // 空闲期 HTTP-only 认证保活（不唤醒 VM，防止静置过期）
+    auth_keepalive_interval_ms: 12 * 3600 * 1000, // 共享 cookies.txt 最小保活间隔（12 小时）
+    auth_keepalive_check_ms: 60 * 60 * 1000, // 后台检查周期（1 小时，未到间隔自动跳过）
     ...cfg,
   };
 }
@@ -1217,7 +1225,11 @@ function buildMediaPrompt(mediaFiles, userText, taskId, videoFrames = null, tran
     lines.push(`用户文字：${userText.trim()}`);
   }
   lines.push("要求：基于文件实际内容回答。");
-  lines.push("若你修改了附件或生成了新文件（包括在原文件上修改后保存），必须保存到目录：" + getRemoteTaskDir(taskId) + "（不要存到其他目录，否则文件无法送达微信），并在回复末尾、任务标记之前，单独一行写：生成文件：<文件的绝对路径>。");
+  const remoteTaskDir =
+    typeof getRemoteTaskDir === "function"
+      ? getRemoteTaskDir(taskId)
+      : path.join(MEDIA_DIR, String(taskId));
+  lines.push("若你修改了附件或生成了新文件（包括在原文件上修改后保存），必须保存到目录：" + remoteTaskDir + "（不要存到其他目录，否则文件无法送达微信），并在回复末尾、任务标记之前，单独一行写：生成文件：<文件的绝对路径>。");
   lines.push(`直接说明结果，不加机械引用头，不显示内部文件路径；末尾单独一行写：任务${taskId}回复完毕。`);
   return lines.join("\n");
 }
@@ -1237,13 +1249,22 @@ function getRemoteHomeDir() {
 }
 
 function getRemoteTaskDir(taskId) {
+  if (typeof MEDIA_REL_FROM_HOME !== "string" || !MEDIA_REL_FROM_HOME) {
+    return path.join(MEDIA_DIR, String(taskId));
+  }
   return path.posix.join(getRemoteHomeDir(), MEDIA_REL_FROM_HOME, String(taskId));
 }
 
 function getRemoteRelPathFromLocal(localPath) {
-  if (!LOCAL_HOME_DIR || LOCAL_HOME_DIR === "/") return null;
+  const homeDir =
+    typeof LOCAL_HOME_DIR === "string"
+      ? LOCAL_HOME_DIR
+      : path.resolve(
+          typeof os?.homedir === "function" ? os.homedir() : (process.env.HOME || ""),
+        );
+  if (!homeDir || homeDir === "/") return null;
   const resolvedLocal = path.resolve(localPath);
-  const relPath = path.relative(LOCAL_HOME_DIR, resolvedLocal).replace(/\\/g, "/");
+  const relPath = path.relative(homeDir, resolvedLocal).replace(/\\/g, "/");
   if (
     !relPath ||
     relPath.startsWith("/") ||
@@ -1645,7 +1666,10 @@ function seedDedup(account) {
 // ---------------------------------------------------------------------------
 function buildMuseText(userText, taskId) {
   const marker = markerFor(taskId);
-  const taskDir = getRemoteTaskDir(taskId);
+  const taskDir =
+    typeof getRemoteTaskDir === "function"
+      ? getRemoteTaskDir(taskId)
+      : path.join(MEDIA_DIR, String(taskId));
   return (
     `[微信任务] 你是用户的微信助手。请直接处理下面的用户消息并给出最终回复。\n` +
     `要求：\n` +
@@ -1799,8 +1823,10 @@ const ARCHIVE_WATCHDOG_IDLE_MS = 10 * 60000; // 巡检兜底的最短未归档�
 const UNARCHIVE_RETRY_DELAYS_MS = [3000, 6000, 10000, 15000]; // 解归档遇休眠/502 退避重试（共 ~34s 唤醒窗口）
 let sessionArchivedAssumed = null; // null=未知，true/false=已确认的实际状态
 let sessionUnarchivedSince = null; // 最近一次确认进入未归档状态的时间
+let lastUnarchiveErrorIsAuth = false; // 最近一次解归档失败是否为 401 认证过期
 let archiveOpChain = Promise.resolve(); // 串行化全部归档/解归档操作，防并发竞态
 let pendingArchiveTimer = null;
+let archiveWatchdogTimer = null;
 
 function isTransientGatewayError(err) {
   const msg = String(err?.stderr || err?.message || err || "");
@@ -1910,6 +1936,7 @@ async function ensureSessionUnarchived(taskId, sessionId = config.weixin_session
     };
 
     try {
+      lastUnarchiveErrorIsAuth = false;
       const maxAttempts = 1 + UNARCHIVE_RETRY_DELAYS_MS.length;
       let wakeAttempted = false;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -1934,6 +1961,7 @@ async function ensureSessionUnarchived(taskId, sessionId = config.weixin_session
       }
       return false;
     } catch (e) {
+      lastUnarchiveErrorIsAuth = isAuthGatewayError(e);
       log(
         "ERROR",
         `自动归档: unarchive failed session=${targetSession} task=${taskId ?? "-"}: ${redact(e.message)}`,
@@ -2014,13 +2042,24 @@ async function initAutoArchive() {
     );
   }
   scheduleArchiveAfterIdle("startup idle");
-  setInterval(() => {
-    if (stopping) return;
-    if (sessionArchivedAssumed !== false || !sessionUnarchivedSince) return;
-    if (Date.now() - sessionUnarchivedSince < ARCHIVE_WATCHDOG_IDLE_MS)
-      return;
-    maybeArchiveSession("watchdog >10min idle").catch(() => {});
-  }, 60000).unref?.();
+  if (!archiveWatchdogTimer) {
+    archiveWatchdogTimer = setInterval(() => {
+      if (stopping) return;
+      if (sessionArchivedAssumed !== false || !sessionUnarchivedSince) return;
+      if (Date.now() - sessionUnarchivedSince < ARCHIVE_WATCHDOG_IDLE_MS)
+        return;
+      maybeArchiveSession("watchdog >10min idle").catch(() => {});
+    }, 60000);
+    archiveWatchdogTimer.unref?.();
+  }
+}
+
+function stopAutoArchive() {
+  cancelPendingArchive();
+  if (archiveWatchdogTimer) {
+    clearInterval(archiveWatchdogTimer);
+    archiveWatchdogTimer = null;
+  }
 }
 
 /** 在 history 中找 seq > baseline、带本任务结束标记的最新 assistant 回复 */
@@ -2078,15 +2117,17 @@ async function waitForReply(id, baseline, taskSignal, sessionId = config.weixin_
         return { ok: false, timeout: true, maxSeq: maxSeqSeen, aborted: true };
       }
       let events;
+      let deadlineTimer = null;
       try {
-        // 用 race 确保单次 history 调用不阻塞超时检查
+        // 用 race 确保单次 history 调用不阻塞超时检查，并在返回后及时清理定时器
         const historyPromise = getHistoryRaw(undefined, controller.signal, sessionId);
         const deadlinePromise = new Promise((_, reject) => {
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
             reject(new Error("deadline exceeded"));
           } else {
-            setTimeout(() => reject(new Error("deadline exceeded")), remaining);
+            deadlineTimer = setTimeout(() => reject(new Error("deadline exceeded")), remaining);
+            deadlineTimer.unref?.();
           }
         });
         events = await Promise.race([historyPromise, deadlinePromise]);
@@ -2094,6 +2135,10 @@ async function waitForReply(id, baseline, taskSignal, sessionId = config.weixin_
       } catch (e) {
         if (e.message === "deadline exceeded" || controller.signal.aborted) {
           return { ok: false, timeout: true, maxSeq: maxSeqSeen };
+        }
+        if (typeof isAuthGatewayError === "function" && isAuthGatewayError(e)) {
+          log("ERROR", `任务 ${id} history 查询认证过期(401)，立即中止轮询: ${redact(e.message)}`);
+          return { ok: false, authExpired: true };
         }
         failStreak++;
         log(
@@ -2103,6 +2148,8 @@ async function waitForReply(id, baseline, taskSignal, sessionId = config.weixin_
         if (failStreak >= 5) return { ok: false, unknown: true }; // D11: 查不到≠没回复
         await sleep(nextPollMs());
         continue;
+      } finally {
+        if (deadlineTimer) clearTimeout(deadlineTimer);
       }
       // 唯一认领依据：本任务的有效结束标记（三重约束：--thread 会话 + seq>baseline + 任务 ID）
       // 严格归属校验：迟到回复不能被后续任务认领，无标记不兜底
@@ -2275,7 +2322,10 @@ function deliveryOutcome(textResult, files) {
 async function sendReply(account, row, taskSignal, fileResults = []) {
   // 展示层清理：移除内部路径和协议标记（附件已单独发送，不丢失）
   // P2：传入已核实的附件路径，仅清理这些精确路径，不误删 URL
-  const knownPaths = extractMentionedTaskPaths(row.reply_text ?? "", row.message_id);
+  const knownPaths =
+    typeof extractMentionedTaskPaths === "function"
+      ? extractMentionedTaskPaths(row.reply_text ?? "", row.message_id)
+      : extractReturnedFilePath(row.reply_text ?? "", row.message_id);
   let outputFormat = null;
   if (typeof getUserPrefs === "function") {
     try {
@@ -2857,12 +2907,21 @@ async function runTask(id, account, opts = {}) {
     if (config.auto_archive) {
       const unarchived = await ensureSessionUnarchived(id);
       if (!unarchived) {
-        setFailed(id, "unarchive failed: 会话解归档失败，未提交 Muse");
+        const isAuth =
+          typeof lastUnarchiveErrorIsAuth === "boolean" && lastUnarchiveErrorIsAuth;
+        setFailed(
+          id,
+          isAuth
+            ? "unarchive failed (401 auth expired): Muse 登录态已过期"
+            : "unarchive failed: 会话解归档失败，未提交 Muse",
+        );
         try {
           await sendNotice(
             account,
             { ...getTask(id), client_id: `wechat-muse:${id}` },
-            "服务暂时不可用，请稍后重试。",
+            isAuth
+              ? "AI 服务登录已过期，已记录告警待刷新，请稍后再试。"
+              : "服务暂时不可用，请稍后重试。",
           );
         } catch {
           /* 通知失败不影响终态 */
@@ -3082,13 +3141,23 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
     "UPDATE tasks SET client_id = ?, updated_at = ? WHERE message_id = ?",
   ).run(clientId, Date.now(), id);
 
-  // baseline（发送前 history 最大 seq；失败则任务记 failed，不静默丢）
+  // baseline（发送前 history 最大 seq；失败则任务记 failed 并明确通知用户，不静默黑洞）
   let baseline;
   try {
     baseline = await getMaxSeq(taskSignal, targetSessionId);
   } catch (e) {
     if (taskSignal.aborted) return;
+    const isAuth = typeof isAuthGatewayError === "function" && isAuthGatewayError(e);
     setFailed(id, e.message);
+    if (typeof sendNotice === "function") {
+      await sendNotice(
+        account,
+        { ...getTask(id), client_id: clientId },
+        isAuth
+          ? "AI 服务登录已过期，已记录告警待刷新，请稍后再试。"
+          : "服务暂时不可用，请稍后重试（或回复「重试」）。",
+      ).catch(() => {});
+    }
     return;
   }
   if (taskSignal.aborted) return;
@@ -3142,7 +3211,17 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
     tMark("cli_send_done");
   } catch (e) {
     if (taskSignal.aborted) return;
+    const isAuth = typeof isAuthGatewayError === "function" && isAuthGatewayError(e);
     setFailed(id, `muse-cli send 失败: ${redact(e.stderr || e.message)}`);
+    if (typeof sendNotice === "function") {
+      await sendNotice(
+        account,
+        { ...getTask(id), client_id: clientId },
+        isAuth
+          ? "AI 服务登录已过期，已记录告警待刷新，请稍后再试。"
+          : "消息提交失败，请稍后重试（或回复「重试」）。",
+      ).catch(() => {});
+    }
     return;
   }
 
@@ -3172,6 +3251,17 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
   }
   if (reply.stopped) {
     log("WARN", `任务 ${id} 等待被中断，保持 running 待重启恢复`);
+    return;
+  }
+  if (reply.authExpired) {
+    setFailed(id, "history 查询返回 401，Muse 登录态已过期");
+    if (typeof sendNotice === "function") {
+      await sendNotice(
+        account,
+        { ...getTask(id), client_id: clientId },
+        "AI 服务登录已过期，已记录告警待刷新，请稍后再试。",
+      ).catch(() => {});
+    }
     return;
   }
   if (reply.unknown) {
@@ -3222,7 +3312,10 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
     if (claimedFiles.length > 0 && typeof pullRemoteFileFromMuse === "function") {
       for (const fp of claimedFiles) {
         if (taskSignal.aborted) break;
-        const localFp = mapRemotePathToLocalTaskPath(fp, id);
+        const localFp =
+          typeof mapRemotePathToLocalTaskPath === "function"
+            ? mapRemotePathToLocalTaskPath(fp, id)
+            : fp;
         if (localFp && !fs.existsSync(localFp) && typeof isPathInTaskDir === "function" && isPathInTaskDir(localFp, id)) {
           await pullRemoteFileFromMuse(localFp, id, taskSignal);
         }
@@ -3231,10 +3324,16 @@ async function runTaskInner(id, account, taskSignal, opts = {}) {
     const returnedFiles = extractReturnedFilePath(reply.text, id);
     const returnedResolved = new Set(returnedFiles.map((p) => path.resolve(p)));
     const missingFiles = claimedFiles.filter((p) => {
-      const localFp = mapRemotePathToLocalTaskPath(p, id);
+      const localFp =
+        typeof mapRemotePathToLocalTaskPath === "function"
+          ? mapRemotePathToLocalTaskPath(p, id)
+          : p;
       return !localFp || !returnedResolved.has(path.resolve(localFp));
     });
-    const mentionedPaths = extractMentionedTaskPaths(reply.text, id);
+    const mentionedPaths =
+      typeof extractMentionedTaskPaths === "function"
+        ? extractMentionedTaskPaths(reply.text, id)
+        : returnedFiles;
     const hasBodyText = typeof cleanReplyForWechat === "function"
       ? Boolean(cleanReplyForWechat(reply.text, id, mentionedPaths))
       : false;
@@ -3917,6 +4016,153 @@ function startReminderScheduler(account) {
   log("INFO", "提醒后台调度器已启动（30s 间隔）");
 }
 
+// ---------------------------------------------------------------------------
+// 认证保活（空闲防过期，0 VM 唤醒）与微信会话健康状态
+// ---------------------------------------------------------------------------
+let authKeepaliveTimer = null;
+let authKeepaliveInitTimer = null;
+let authKeepaliveRunning = false;
+let lastAuthKeepaliveState = null;
+let lastWechatHealthStatus = null;
+
+function resolveAuthKeepaliveScript() {
+  const candidates = [
+    MUSE_AUTH_KEEPALIVE_SCRIPT,
+    path.resolve(BRIDGE_DIR, "..", "..", "muse-auth-keepalive.py"),
+  ];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+function writeWechatHealth(status, accountId, extra = {}) {
+  try {
+    if (status === "ok" && lastWechatHealthStatus === "ok") return;
+    lastWechatHealthStatus = status;
+    const payload = {
+      status,
+      account_id: accountId || "default",
+      profile: PROFILE,
+      updated_at: Date.now(),
+      ...extra,
+    };
+    if (typeof atomicWriteFile === "function") {
+      atomicWriteFile(WECHAT_HEALTH_PATH, JSON.stringify(payload, null, 2) + "\n", 0o600);
+    } else {
+      fs.mkdirSync(path.dirname(WECHAT_HEALTH_PATH), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(WECHAT_HEALTH_PATH, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+    }
+  } catch (e) {
+    log("WARN", `写入微信健康状态失败: ${redact(e.message)}`);
+  }
+}
+
+async function runMuseAuthKeepalive({ force = false, reason = "scheduled" } = {}) {
+  if (stopping || authKeepaliveRunning) return { ok: true, skipped: true, reason: "busy" };
+  if (config?.auth_keepalive_enabled === false) return { ok: true, skipped: true, reason: "disabled" };
+  const scriptPath = resolveAuthKeepaliveScript();
+  if (!scriptPath) return { ok: true, skipped: true, reason: "missing_script" };
+
+  authKeepaliveRunning = true;
+  try {
+    const minIntervalSec = Math.max(
+      60,
+      Math.floor((config?.auth_keepalive_interval_ms ?? 12 * 3600 * 1000) / 1000),
+    );
+    const pythonBin = resolveMusePythonBin();
+    const args = [
+      scriptPath,
+      "--min-interval",
+      String(minIntervalSec),
+      "--caller",
+      PROFILE,
+    ];
+    if (force) args.push("--force");
+
+    const execKeepalive = async () => {
+      try {
+        const out = await execFileAsync(pythonBin, args, {
+          timeout: 30000,
+          maxBuffer: 512 * 1024,
+        });
+        return parseLastJsonLine(out?.stdout) || { ok: true, status: "ok" };
+      } catch (e) {
+        const parsed = parseLastJsonLine(e?.stdout);
+        if (parsed) return parsed;
+        return {
+          ok: false,
+          status: "transient_error",
+          error: redact(e?.stderr || e?.message || String(e)).slice(0, 200),
+        };
+      }
+    };
+
+    const res = await (async () => {
+      const task = museCliQueue.then(execKeepalive);
+      museCliQueue = task.catch(() => {});
+      return task;
+    })();
+
+    if (res.status === "ok" && !res.skipped) {
+      const tag = res.recovered
+        ? "认证已自动恢复"
+        : res.rotated
+          ? "Cookie 已轮换续期"
+          : "保活确认有效";
+      log("INFO", `Muse 认证保活(${reason}): ${tag}`);
+      lastAuthKeepaliveState = "ok";
+    } else if (res.status === "auth_expired") {
+      if (lastAuthKeepaliveState !== "auth_expired") {
+        log("ERROR", `Muse 认证保活(${reason}): Cookie 已失效(401)，已触发熔断等待重新导入 cookies.txt`);
+        lastAuthKeepaliveState = "auth_expired";
+      }
+    } else if (res.status === "transient_error") {
+      log("WARN", `Muse 认证保活(${reason}) 遇瞬时错误（不熔断）: ${redact(res.error || "")}`);
+    } else if (res.status === "ok") {
+      lastAuthKeepaliveState = "ok";
+    }
+    return res;
+  } finally {
+    authKeepaliveRunning = false;
+  }
+}
+
+function startAuthKeepaliveScheduler() {
+  if (config?.auth_keepalive_enabled === false) return;
+  if (authKeepaliveTimer) return;
+  const checkMs = Math.max(60 * 1000, config?.auth_keepalive_check_ms ?? 60 * 60 * 1000);
+  authKeepaliveInitTimer = setTimeout(() => {
+    authKeepaliveInitTimer = null;
+    if (!stopping) {
+      runMuseAuthKeepalive({ reason: "startup-sync" }).catch(() => {});
+    }
+  }, 15000);
+  authKeepaliveInitTimer.unref?.();
+
+  authKeepaliveTimer = setInterval(() => {
+    if (!stopping) {
+      runMuseAuthKeepalive({ reason: "scheduled" }).catch(() => {});
+    }
+  }, checkMs);
+  authKeepaliveTimer.unref?.();
+  log(
+    "INFO",
+    `Muse 认证保活调度器已启动（间隔=${Math.round((config?.auth_keepalive_interval_ms ?? 12 * 3600 * 1000) / 3600000)}h，检查周期=${Math.round(checkMs / 60000)}m，0 VM 唤醒）`,
+  );
+}
+
+function stopAuthKeepaliveScheduler() {
+  if (authKeepaliveInitTimer) {
+    clearTimeout(authKeepaliveInitTimer);
+    authKeepaliveInitTimer = null;
+  }
+  if (authKeepaliveTimer) {
+    clearInterval(authKeepaliveTimer);
+    authKeepaliveTimer = null;
+  }
+}
+
 function stopReminderScheduler() {
   if (schedulerTimer) {
     clearInterval(schedulerTimer);
@@ -4008,6 +4254,12 @@ async function mainLoop(account) {
     const errcode = resp.errcode ?? resp.ret ?? 0;
     if (errcode === SESSION_EXPIRED_ERRCODE) {
       pauseSession(account.accountId);
+      if (typeof writeWechatHealth === "function") {
+        writeWechatHealth("session_expired", account.accountId, {
+          errcode,
+          paused_until_ms: Date.now() + getRemainingPauseMs(account.accountId),
+        });
+      }
       log(
         "ERROR",
         "微信登录态过期 (errcode=-14)，暂停 1 小时，需用户重新扫码登录",
@@ -4021,6 +4273,9 @@ async function mainLoop(account) {
       );
       await sleep(5000);
       continue;
+    }
+    if (typeof writeWechatHealth === "function") {
+      writeWechatHealth("ok", account.accountId, { errcode: 0 });
     }
     // 崩溃安全：先处理本批全部消息（落库去重），再推进游标。
     // 若在处理中途崩溃，buf 未推进，重启后重拉本批；已落库的消息靠 INSERT OR IGNORE 去重，
@@ -4103,10 +4358,13 @@ async function main() {
     if (typeof initAutoArchive === "function") await initAutoArchive();
     startReminderScheduler(account); // 修复2：启动后台调度
     if (typeof startSessionRotationScheduler === "function") startSessionRotationScheduler();
+    if (typeof startAuthKeepaliveScheduler === "function") startAuthKeepaliveScheduler();
     try {
       await mainLoop(account);
     } finally {
+      if (typeof stopAuthKeepaliveScheduler === "function") stopAuthKeepaliveScheduler();
       if (typeof stopSessionRotationScheduler === "function") stopSessionRotationScheduler();
+      if (typeof stopAutoArchive === "function") stopAutoArchive();
       stopReminderScheduler(); // 修复2：退出时停止
     }
   } catch (e) {
